@@ -1,0 +1,141 @@
+diff -ruN a9/java/Thanhhoa/mt_region/core/region/Region.java b9/java/Thanhhoa/mt_region/core/region/Region.java
+--- a9/java/Thanhhoa/mt_region/core/region/Region.java	2026-12-06 06:30:31.240716522 +0000
++++ b9/java/Thanhhoa/mt_region/core/region/Region.java	2026-12-06 06:30:31.244861891 +0000
+@@ -65,6 +65,8 @@
+     public final LongArrayList blockEntityTickChunks = new LongArrayList();
+     public final ArrayList<LevelChunk> randomTickQueue = new ArrayList<>();
+     public int randomTickSpeed;
++    /** Dấu của stage gần nhất đã gom region này (chỉ Main đọc/ghi) để không thêm trùng vào batch. */
++    public int stageEpoch;
+ 
+     /** Hàng đợi của một pha (RegionEngine.PHASE_*). */
+     public ArrayList<Runnable> phaseList(int phase) {
+diff -ruN a9/java/Thanhhoa/mt_region/core/region/RegionDriver.java b9/java/Thanhhoa/mt_region/core/region/RegionDriver.java
+--- a9/java/Thanhhoa/mt_region/core/region/RegionDriver.java	2026-12-06 06:30:31.246350479 +0000
++++ b9/java/Thanhhoa/mt_region/core/region/RegionDriver.java	2026-12-06 06:30:31.247780170 +0000
+@@ -27,6 +27,10 @@
+ public final class RegionDriver {
+     private static final Logger LOGGER = LogUtils.getLogger();
+     public static final int MAX_PASSES = 16;
++    /** Stage 1 của tick: scheduled + random + inbox, chạy trước runBlockEvents. */
++    public static final int STAGE_PRE = 0;
++    /** Stage 2 của tick: inbox + entity + block entity + inbox, chạy khi tickBlockEntities kết thúc. */
++    public static final int STAGE_POST = 1;
+     public static final int DRAIN_BUDGET = 50_000;
+     public static final int DIRTY_BUDGET = 2048;
+     private static final int WHEEL_SIZE = 64;
+@@ -43,6 +47,9 @@
+     private final ArrayList<Region> phaseRegionsBuf = new ArrayList<>();
+     private final ArrayList<Region> parallelBuf = new ArrayList<>();
+     private final ArrayList<Region> activeBatchBuf = new ArrayList<>();
++    private final ArrayList<Region> stageBuf = new ArrayList<>();
++    private final ArrayList<Region> stageTmp = new ArrayList<>();
++    private int stageEpoch;
+ 
+     public long ticks;
+     public long merges;
+@@ -181,13 +188,98 @@
+     private void runRegionPhase(Region r, int phase) {
+         engine.setActing(r);
+         try {
+-            runTypedPhase(r, phase);
+-            List<Runnable> work = r.phaseList(phase);
+-            if (!work.isEmpty()) {
+-                for (int i = 0; i < work.size(); i++) {
+-                    runPhaseTask(work.get(i), r);
++            runPhaseBody(r, phase);
++        } finally {
++            engine.resetActing();
++        }
++    }
++
++    /** Thân của một pha cho một region (caller đã setActing). */
++    private void runPhaseBody(Region r, int phase) {
++        runTypedPhase(r, phase);
++        List<Runnable> work = r.phaseList(phase);
++        if (!work.isEmpty()) {
++            for (int i = 0; i < work.size(); i++) {
++                runPhaseTask(work.get(i), r);
++            }
++            work.clear();
++        }
++    }
++
++    /**
++     * Một BARRIER cho cả stage thay vì một barrier cho mỗi pha / mỗi lần drain.
++     * Mỗi region có việc chạy trọn phần của mình trên worker, liền một mạch:
++     * <ul>
++     *   <li>STAGE_PRE: scheduled tick, random tick, rồi rút inbox.</li>
++     *   <li>STAGE_POST: rút inbox (hệ quả của block events), entity, block entity, rồi rút inbox.</li>
++     * </ul>
++     * Region đang chờ gộp (pendingForward) chỉ chạy hàng đợi tick, phần inbox của nó để pass activate cuối tick xử lý.
++     * Việc chéo region còn dở sau stage vẫn nằm trong {@code engine.active} và được rút ở cuối tick.
++     */
++    public void runStage(int stage) {
++        if (!engine.isLive() || !RegionEngine.MULTI_THREAD_ENABLED) {
++            return;
++        }
++        final int p0 = stage == STAGE_PRE ? RegionEngine.PHASE_SCHEDULED : RegionEngine.PHASE_ENTITY;
++        final int p1 = stage == STAGE_PRE ? RegionEngine.PHASE_RANDOM : RegionEngine.PHASE_BLOCK_ENTITY;
++        engine.resetActing();
++        final int epoch = ++stageEpoch;
++        stageBuf.clear();
++        // 1. region có hàng đợi tick trong các pha của stage
++        for (int p = p0; p <= p1; p++) {
++            engine.takePhase(p, stageTmp);
++            for (int i = 0; i < stageTmp.size(); i++) {
++                Region r = stageTmp.get(i);
++                if (r.closed || r.state != RegionState.ACTIVE) {
++                    runPhaseInline(r, p);
++                } else if (r.stageEpoch != epoch) {
++                    r.stageEpoch = epoch;
++                    stageBuf.add(r);
+                 }
+-                work.clear();
++            }
++        }
++        stageTmp.clear();
++        // 2. region đang có inbox chờ (trừ region đang chờ gộp: để activate ở cuối tick)
++        Iterator<Region> it = engine.active.iterator();
++        while (it.hasNext()) {
++            Region r = it.next();
++            if (r.closed || r.state != RegionState.ACTIVE) {
++                continue;
++            }
++            Region pf = r.pendingForward.get();
++            if (pf != null && pf != Region.RETIRING) {
++                continue;
++            }
++            it.remove();
++            if (r.stageEpoch != epoch) {
++                r.stageEpoch = epoch;
++                stageBuf.add(r);
++            }
++        }
++        if (stageBuf.isEmpty()) {
++            return;
++        }
++        stageBuf.sort(BY_ID_DESC);
++        scheduler().runParallelBatch(stageBuf, r -> runRegionStage(r, p0, p1));
++        stageBuf.clear();
++        LevelWriteBuffer.flush(engine);
++        engine.flushDirtyOut();
++    }
++
++    /** Chạy trên worker: toàn bộ phần việc của một region trong một stage. */
++    private void runRegionStage(Region r, int p0, int p1) {
++        Region pf = r.pendingForward.get();
++        boolean merging = pf != null && pf != Region.RETIRING;
++        engine.setActing(r);
++        try {
++            if (p0 == RegionEngine.PHASE_ENTITY && !merging) {
++                runRegionWork(r); // hệ quả của block events phải áp trước khi entity chạy
++            }
++            for (int p = p0; p <= p1; p++) {
++                runPhaseBody(r, p);
++            }
++            if (!merging) {
++                runRegionWork(r); // hệ quả của chính stage này (neighbor update, dirty...)
+             }
+         } finally {
+             engine.resetActing();

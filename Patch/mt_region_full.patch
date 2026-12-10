@@ -1,0 +1,971 @@
+diff -ruN a/java/Thanhhoa/mt_region/core/region/Region.java b2/java/Thanhhoa/mt_region/core/region/Region.java
+--- a/java/Thanhhoa/mt_region/core/region/Region.java	2026-12-04 10:57:37.664802803 +0000
++++ b2/java/Thanhhoa/mt_region/core/region/Region.java	2026-12-04 11:02:48.706609422 +0000
+@@ -6,6 +6,7 @@
+ import it.unimi.dsi.fastutil.ints.Int2LongOpenHashMap;
+ import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+ 
++import java.util.ArrayList;
+ import java.util.concurrent.ConcurrentLinkedQueue;
+ import java.util.concurrent.atomic.AtomicInteger;
+ import java.util.concurrent.atomic.AtomicReference;
+@@ -34,6 +35,24 @@
+ 
+     public final ConcurrentLinkedQueue<Handoff> inbox = new ConcurrentLinkedQueue<>();
+ 
++    // ---- hàng đợi tick theo pha: Main xếp vào (chỉ khi barrier chưa chạy), worker của region tự chạy rồi xóa ----
++    // Ghi bởi Main trước barrier, đọc/xóa bởi worker trong barrier, Main đọc lại sau barrier: có happens-before
++    // qua submit/Future.get của executor nên không cần khóa.
++    private final ArrayList<Runnable> scheduledWork = new ArrayList<>();
++    private final ArrayList<Runnable> randomWork = new ArrayList<>();
++    private final ArrayList<Runnable> entityWork = new ArrayList<>();
++    private final ArrayList<Runnable> blockEntityWork = new ArrayList<>();
++
++    /** Hàng đợi của một pha (RegionEngine.PHASE_*). */
++    public ArrayList<Runnable> phaseList(int phase) {
++        return switch (phase) {
++            case RegionEngine.PHASE_SCHEDULED -> scheduledWork;
++            case RegionEngine.PHASE_RANDOM -> randomWork;
++            case RegionEngine.PHASE_ENTITY -> entityWork;
++            default -> blockEntityWork;
++        };
++    }
++
+     // ---- dữ liệu chỉ chủ chạm vào ----
+     public final LongOpenHashSet chunks = new LongOpenHashSet();
+     public EdgeSet edges = new EdgeSet();
+diff -ruN a/java/Thanhhoa/mt_region/core/region/RegionDriver.java b2/java/Thanhhoa/mt_region/core/region/RegionDriver.java
+--- a/java/Thanhhoa/mt_region/core/region/RegionDriver.java	2026-12-04 10:57:37.664843611 +0000
++++ b2/java/Thanhhoa/mt_region/core/region/RegionDriver.java	2026-12-04 11:02:48.707664617 +0000
+@@ -10,7 +10,12 @@
+ import java.util.function.LongConsumer;
+ 
+ /**
+- * Thay scheduler: chạy tuần tự mọi region có việc trên thread Main, một lần mỗi tick của level (sau vanilla tick).
++ * Điều phối region mỗi tick của level (sau vanilla tick).
++ *
++ * <p>Main chỉ làm việc cấu trúc (activate/gộp, flushDirtyOut, endOfTick/tách). Phần thân task của region
++ * (drainInbox, drainDirty) LUÔN chạy trên worker của {@link RegionScheduler}, kể cả khi batch chỉ có 1 region.
++ * Không còn đường nào đẩy việc ngược về Main. Chỉ khi tắt multi-thread (-Dmt_region.singleThread=true)
++ * thì mới chạy tuần tự trên Main để debug.
+  *
+  * <p>Một lượt: nhiều pass (loser id lớn trước winner id nhỏ, để batch vừa nộp được áp ngay trong tick);
+  * mỗi region: activate (nếu có pendingForward), drainInbox, drainDirty. Cuối tick: endOfTick (nhả cạnh, tách).
+@@ -31,7 +36,6 @@
+     private final RegionSplit split;
+     private final LongConsumer dirtyRunner;
+     private RegionScheduler scheduler;
+-    private ShadowRelayEngine shadowRelay;
+ 
+     public long ticks;
+     public long merges;
+@@ -59,11 +63,12 @@
+         }
+         engine.resetActing();
+         engine.setTick(gameTime);
++        flushPhases(); // an toàn: không để việc tick còn sót trong hàng đợi khi gộp/tách ở cuối tick
+         engine.runDeferred();
+         engine.flushDirtyOut();
+         ticks++;
+ 
+-        int pass = runActivePasses(MAX_PASSES, false);
++        int pass = runActivePasses(MAX_PASSES);
+         lastPasses = pass;
+         if (pass == MAX_PASSES && !engine.active.isEmpty()) {
+             passLimitHits++;
+@@ -114,18 +119,108 @@
+     }
+ 
+     /**
+-     * Micro-drain giữa các pha trong một vanilla tick (sau blockEvents, trước tickBlockEntities).
++     * Micro-drain giữa các pha trong một vanilla tick (trước/sau blockEvents, trước tickBlockEntities).
+      * Chỉ rút inbox/ChunkInbox/dirty đang chờ, không tăng ticks và không chạy endOfTick/ghostOverlay.clear().
++     * Việc rút chạy trên worker, Main chỉ chờ barrier.
+      */
+     public void drainPendingOnly() {
+         if (!engine.isLive() || engine.active.isEmpty()) {
+             return;
+         }
+         engine.resetActing();
+-        runActivePasses(4, true);
++        runActivePasses(4);
++    }
++
++    /**
++     * Barrier của một pha tick: mỗi region có việc chạy NGUYÊN hàng đợi tick của mình trên worker
++     * (theo đúng thứ tự Main đã xếp = thứ tự vanilla trong region). Main chỉ chờ.
++     * Việc của region đang đóng (không nên xảy ra) chạy tại chỗ trên Main để không bị mất tick.
++     */
++    public void runPhase(int phase) {
++        if (!engine.isLive() || !RegionEngine.MULTI_THREAD_ENABLED) {
++            return;
++        }
++        List<Region> regions = engine.takePhase(phase);
++        if (regions.isEmpty()) {
++            return;
++        }
++        engine.resetActing();
++        regions.sort(BY_ID_DESC);
++        List<Region> parallel = new ArrayList<>(regions.size());
++        for (Region r : regions) {
++            if (r.closed || r.state != RegionState.ACTIVE) {
++                runPhaseInline(r, phase);
++            } else {
++                parallel.add(r);
++            }
++        }
++        if (!parallel.isEmpty()) {
++            scheduler().runParallelBatch(parallel, r -> runRegionPhase(r, phase));
++        }
++        engine.flushDirtyOut();
++    }
++
++    private void flushPhases() {
++        for (int p = 0; p < RegionEngine.PHASE_COUNT; p++) {
++            runPhase(p);
++        }
++    }
++
++    /** Chạy trên worker: acting = r, chạy hết hàng đợi của pha rồi xóa. */
++    private void runRegionPhase(Region r, int phase) {
++        List<Runnable> work = r.phaseList(phase);
++        if (work.isEmpty()) {
++            return;
++        }
++        engine.setActing(r);
++        try {
++            for (int i = 0; i < work.size(); i++) {
++                runPhaseTask(work.get(i), r);
++            }
++        } finally {
++            work.clear();
++            engine.resetActing();
++        }
++    }
++
++    private void runPhaseInline(Region r, int phase) {
++        List<Runnable> work = r.phaseList(phase);
++        List<Runnable> copy = new ArrayList<>(work);
++        work.clear();
++        for (Runnable t : copy) {
++            runPhaseTask(t, r);
++        }
++    }
++
++    private void runPhaseTask(Runnable t, Region r) {
++        try {
++            t.run();
++        } catch (Throwable ex) {
++            engine.metrics.taskFailed.increment();
++            LOGGER.error("[MT_Region] tick task lỗi trong region {}", r.id, ex);
++        }
++    }
++
++    /** Dừng worker pool (gọi khi server dừng). */
++    public void shutdown() {
++        RegionScheduler s = scheduler;
++        scheduler = null;
++        if (s != null) {
++            s.shutdown();
++        }
++    }
++
++    private RegionScheduler scheduler() {
++        RegionScheduler s = scheduler;
++        if (s == null) {
++            int threads = Integer.getInteger("mt_region.threads", Math.max(2, Runtime.getRuntime().availableProcessors() / 2));
++            s = new RegionScheduler(engine, this::runRegionWork, threads);
++            scheduler = s;
++        }
++        return s;
+     }
+ 
+-    private int runActivePasses(int maxPasses, boolean microDrain) {
++    private int runActivePasses(int maxPasses) {
+         int pass = 0;
+         for (; pass < maxPasses; pass++) {
+             List<Region> batch = takeActive();
+@@ -133,33 +228,9 @@
+                 break;
+             }
+             batch.sort(BY_ID_DESC);
+-            boolean usePool = !microDrain || batch.size() >= 2;
+-            if (ShadowRelayEngine.ENABLED && usePool) {
+-                List<Region> parallel = new ArrayList<>();
+-                for (Region r : batch) {
+-                    if (r.closed || r.state != RegionState.ACTIVE) {
+-                        continue;
+-                    }
+-                    Region pf = r.pendingForward.get();
+-                    if (pf != null && pf != Region.RETIRING) {
+-                        if (engine.activate(r)) {
+-                            merges++;
+-                        } else {
+-                            gateBusy++;
+-                            engine.active.add(r);
+-                        }
+-                    } else {
+-                        parallel.add(r);
+-                    }
+-                }
+-                if (!parallel.isEmpty()) {
+-                    if (shadowRelay == null) {
+-                        shadowRelay = new ShadowRelayEngine(engine, Math.max(2, Runtime.getRuntime().availableProcessors() / 2));
+-                    }
+-                    shadowRelay.dispatchAndRelayToMain(parallel, dirtyRunner);
+-                }
+-            } else if (RegionEngine.MULTI_THREAD_ENABLED && usePool) {
+-                List<Region> parallel = new ArrayList<>();
++            if (RegionEngine.MULTI_THREAD_ENABLED) {
++                // Main: chỉ gộp (activate) region có pendingForward. Phần còn lại giao hết cho worker.
++                List<Region> parallel = new ArrayList<>(batch.size());
+                 for (Region r : batch) {
+                     if (r.closed || r.state != RegionState.ACTIVE) {
+                         continue;
+@@ -177,10 +248,7 @@
+                     }
+                 }
+                 if (!parallel.isEmpty()) {
+-                    if (scheduler == null) {
+-                        scheduler = new RegionScheduler(engine, this::runRegionWork, Math.max(2, Runtime.getRuntime().availableProcessors() / 2));
+-                    }
+-                    scheduler.runParallelBatch(parallel);
++                    scheduler().runParallelBatch(parallel);
+                 }
+             } else {
+                 for (Region r : batch) {
+diff -ruN a/java/Thanhhoa/mt_region/core/region/RegionEngine.java b2/java/Thanhhoa/mt_region/core/region/RegionEngine.java
+--- a/java/Thanhhoa/mt_region/core/region/RegionEngine.java	2026-12-04 10:57:37.664864045 +0000
++++ b2/java/Thanhhoa/mt_region/core/region/RegionEngine.java	2026-12-04 11:02:48.706887929 +0000
+@@ -27,8 +27,8 @@
+ /**
+  * Lõi Tầng 1 ở chế độ Main-thread: TABLE, send, requestLink, activate, drainInbox, unload, DIRTY.
+  *
+- * <p>Không có scheduler đa luồng. {@link RegionDriver} chạy tuần tự các region trên thread Main mỗi tick.
+- * "Chủ" được mô phỏng bằng {@code acting}: region đang được driver chạy. Ngoài driver (vanilla tick,
++ * <p>{@link RegionDriver} giao phần thân task của region cho worker của {@link RegionScheduler} (Main chỉ gộp/tách).
++ * "Chủ" được biểu diễn bằng {@code acting}: region đang được driver chạy trên thread hiện tại. Ngoài driver (vanilla tick,
+  * acting == null) thao tác chạy tại chỗ, riêng neighbor update và atomic vẫn bị phân loại theo region
+  * nguồn và đích để lộ lỗi gộp/biên.
+  */
+@@ -307,6 +307,62 @@
+         return (a == null && isMainThread()) || a == base;
+     }
+ 
++    // ---------------------------------------------------------------- tick theo pha (region tự chạy tick của mình)
++
++    /** Scheduled block/fluid tick (trước raid/chunkSource/blockEvents). */
++    public static final int PHASE_SCHEDULED = 0;
++    /** Random tick theo chunk (ServerLevel.tickChunk). */
++    public static final int PHASE_RANDOM = 1;
++    /** Entity tick (tickNonPassenger). */
++    public static final int PHASE_ENTITY = 2;
++    /** Block entity tick. */
++    public static final int PHASE_BLOCK_ENTITY = 3;
++    public static final int PHASE_COUNT = 4;
++
++    /** Region có việc trong hàng đợi của từng pha (chỉ Main thêm/xóa, worker không chạm). */
++    private final List<Set<Region>> phasePending = List.of(
++            ConcurrentHashMap.<Region>newKeySet(),
++            ConcurrentHashMap.<Region>newKeySet(),
++            ConcurrentHashMap.<Region>newKeySet(),
++            ConcurrentHashMap.<Region>newKeySet());
++
++    /**
++     * Main xếp một việc tick vào hàng đợi của region chủ chunk (không tạo Handoff, không qua inbox, không sort).
++     * Worker của region sẽ chạy hàng đợi này ở barrier của pha ({@link RegionDriver#runPhase}).
++     * Trả false khi không xếp được (đang ở worker, chunk chưa đăng ký/chưa ready, region đang đóng): caller dùng đường cũ.
++     */
++    public boolean enqueuePhase(int phase, long chunkKey, Runnable work) {
++        if (!MULTI_THREAD_ENABLED || !live || acting.get() != null || !isMainThread()) {
++            return false;
++        }
++        ChunkIndex.ChunkEntry e = chunkIndex.getEntry(chunkKey);
++        if (e == null) {
++            return false;
++        }
++        ChunkIndex.State s = e.state;
++        if (!s.ready) {
++            return false;
++        }
++        Region r = s.region.resolve();
++        if (r.closed || r.state != RegionState.ACTIVE) {
++            return false;
++        }
++        r.phaseList(phase).add(work);
++        phasePending.get(phase).add(r);
++        return true;
++    }
++
++    /** Lấy (và xóa khỏi tập chờ) các region có việc trong pha. Chỉ gọi trên Main, ở barrier. */
++    public List<Region> takePhase(int phase) {
++        Set<Region> set = phasePending.get(phase);
++        if (set.isEmpty()) {
++            return List.of();
++        }
++        List<Region> out = new ArrayList<>(set);
++        set.clear();
++        return out;
++    }
++
+     // ---------------------------------------------------------------- send
+ 
+     private static boolean isStructuralHandoff(Handoff h) {
+diff -ruN a/java/Thanhhoa/mt_region/core/region/RegionScheduler.java b2/java/Thanhhoa/mt_region/core/region/RegionScheduler.java
+--- a/java/Thanhhoa/mt_region/core/region/RegionScheduler.java	2026-12-04 10:57:37.665552753 +0000
++++ b2/java/Thanhhoa/mt_region/core/region/RegionScheduler.java	2026-12-04 11:02:48.707196902 +0000
+@@ -3,6 +3,7 @@
+ import java.util.ArrayList;
+ import java.util.List;
+ import java.util.concurrent.Callable;
++import java.util.concurrent.ExecutionException;
+ import java.util.concurrent.ExecutorService;
+ import java.util.concurrent.Executors;
+ import java.util.concurrent.Future;
+@@ -12,6 +13,8 @@
+ /**
+  * Bộ điều phối đa luồng 2 pha (hỗ trợ chạy song song các Region độc lập):
+  * - Pha 1 (song song): Worker pool chạy {@code worker} (drainInbox & drainDirty) cho từng Region.
++ *   Luôn chạy trên worker, kể cả batch chỉ có 1 region, để thread-affinity (acting, isRegionWorker,
++ *   bỏ ThreadingDetector, đọc chunk lock-free) giống hệt nhau ở mọi lần chạy.
+  * - Pha 2 (đồng bộ trên Main): activate (gộp), flushDirtyOut, và RegionSplit.endOfTick (tách).
+  */
+ public final class RegionScheduler {
+@@ -39,39 +42,64 @@
+     }
+ 
+     /**
+-     * Chạy song song một batch region trên worker pool và chờ hoàn tất barrier cuối pha.
++     * Chạy song song một batch region trên worker pool và chờ barrier cuối pha.
++     * Luôn đi qua pool; chỉ khi đã đứng trên một worker (gọi lồng) mới chạy tại chỗ để khỏi tự chờ chính pool.
+      */
+     public void runParallelBatch(List<Region> batch) {
++        runParallelBatch(batch, worker);
++    }
++
++    /** Như {@link #runParallelBatch(List)} nhưng với phần việc do caller chỉ định (ví dụ chạy hàng đợi tick của một pha). */
++    public void runParallelBatch(List<Region> batch, Consumer<Region> work) {
+         if (batch.isEmpty()) {
+             return;
+         }
+-        if (batch.size() == 1) {
+-            runOne(batch.get(0));
++        if (Thread.currentThread() instanceof RegionWorkerThread) {
++            for (Region r : batch) {
++                runOne(r, work);
++            }
+             return;
+         }
+         List<Callable<Void>> tasks = new ArrayList<>(batch.size());
+         for (Region r : batch) {
+             tasks.add(() -> {
+-                runOne(r);
++                runOne(r, work);
+                 return null;
+             });
+         }
++        List<Future<Void>> futures;
+         try {
+-            List<Future<Void>> futures = pool.invokeAll(tasks);
+-            for (Future<Void> f : futures) {
++            futures = pool.invokeAll(tasks);
++        } catch (InterruptedException e) {
++            Thread.currentThread().interrupt();
++            engine.metrics.taskFailed.increment();
++            return;
++        }
++        for (Future<Void> f : futures) {
++            try {
+                 f.get();
++            } catch (InterruptedException e) {
++                Thread.currentThread().interrupt();
++                engine.metrics.taskFailed.increment();
++                return;
++            } catch (ExecutionException e) {
++                engine.metrics.taskFailed.increment();
++                e.getCause().printStackTrace();
+             }
+-        } catch (Throwable t) {
+-            engine.metrics.taskFailed.increment();
+-            t.printStackTrace();
+         }
+     }
+ 
+-    private void runOne(Region r) {
++    private void runOne(Region r, Consumer<Region> work) {
+         if (r.closed || r.state != RegionState.ACTIVE) {
+             return;
+         }
+-        worker.accept(r);
++        try {
++            work.accept(r);
++        } catch (Throwable t) {
++            // Một region lỗi không được làm hỏng barrier của các region còn lại.
++            engine.metrics.taskFailed.increment();
++            t.printStackTrace();
++        }
+     }
+ 
+     public void shutdown() {
+diff -ruN a/java/Thanhhoa/mt_region/core/region/ShadowRelayEngine.java b2/java/Thanhhoa/mt_region/core/region/ShadowRelayEngine.java
+--- a/java/Thanhhoa/mt_region/core/region/ShadowRelayEngine.java	2026-12-04 10:57:37.665562376 +0000
++++ b2/java/Thanhhoa/mt_region/core/region/ShadowRelayEngine.java	1970-01-01 00:00:00.000000000 +0000
+@@ -1,206 +0,0 @@
+-package Thanhhoa.mt_region.core.region;
+-
+-import Thanhhoa.mt_region.core.gate.Handoff;
+-
+-import java.util.ArrayList;
+-import java.util.Comparator;
+-import java.util.List;
+-import java.util.concurrent.Callable;
+-import java.util.concurrent.ConcurrentHashMap;
+-import java.util.concurrent.ConcurrentLinkedQueue;
+-import java.util.concurrent.ExecutorService;
+-import java.util.concurrent.Executors;
+-import java.util.concurrent.Future;
+-import java.util.concurrent.atomic.AtomicInteger;
+-import java.util.concurrent.atomic.AtomicLong;
+-import java.util.concurrent.locks.ReentrantLock;
+-import java.util.function.LongConsumer;
+-
+-/**
+- * Engine tạm ("Shadow Relay"): cấp đủ thread pool, khóa chống xung đột ghi chéo theo region
+- * và ThreadLocal worker; nhưng khi worker nhận task thì KHÔNG thực thi logic game mà chỉ
+- * sắp xếp lại thứ tự rồi đẩy toàn bộ về queue của Main thread để Main chạy an toàn.
+- */
+-public final class ShadowRelayEngine {
+-    /** Bật true (hoặc truyền -Dmt_region.shadowRelay=true) để RegionDriver đẩy batch qua ShadowRelayEngine. */
+-    public static volatile boolean ENABLED = Boolean.getBoolean("mt_region.shadowRelay");
+-
+-    private static final AtomicInteger WORKER_ID = new AtomicInteger(1);
+-    private static final ThreadLocal<Region> WORKER_REGION = new ThreadLocal<>();
+-
+-    public record RelayedTask(Region region, long sortKey, long seq, Handoff handoff, long dirtyPos, boolean isDirty) {
+-        private static final Comparator<RelayedTask> ORDER =
+-                Comparator.comparingLong(RelayedTask::sortKey)
+-                        .thenComparingLong(RelayedTask::seq);
+-    }
+-
+-    private final RegionEngine engine;
+-    private final ExecutorService pool;
+-    private final ConcurrentHashMap<Long, ReentrantLock> regionLocks = new ConcurrentHashMap<>();
+-    private final ConcurrentLinkedQueue<RelayedTask> mainRelayQueue = new ConcurrentLinkedQueue<>();
+-    private final AtomicLong seqGen = new AtomicLong(1L);
+-
+-    // Bộ đếm kiểm tra luồng chạy thật
+-    public final AtomicLong dispatchedBatches = new AtomicLong();
+-    public final AtomicLong workerReceived = new AtomicLong();
+-    public final AtomicLong workerSorted = new AtomicLong();
+-    public final AtomicLong relayedToMain = new AtomicLong();
+-    public final AtomicLong executedOnMain = new AtomicLong();
+-    public final AtomicLong conflictGuards = new AtomicLong();
+-
+-    public ShadowRelayEngine(RegionEngine engine, int threads) {
+-        this.engine = engine;
+-        int workers = Math.max(1, threads);
+-        this.pool = Executors.newFixedThreadPool(workers, r -> {
+-            Thread t = new Thread(r, "MT-ShadowWorker-" + WORKER_ID.getAndIncrement());
+-            t.setDaemon(true);
+-            return t;
+-        });
+-    }
+-
+-    public static boolean isOnShadowWorker() {
+-        return WORKER_REGION.get() != null;
+-    }
+-
+-    /**
+-     * Pha 1 (Worker pool): Worker nhận batch region, khóa chống xung đột ghi chéo, rút inbox/dirty,
+-     * sắp xếp lại theo (chunkKey, seq) rồi đẩy về {@code mainRelayQueue} — KHÔNG thực thi task trên worker.
+-     * Pha 2 (Main thread): Rút {@code mainRelayQueue} và thực thi toàn bộ trên Main thread.
+-     */
+-    public void dispatchAndRelayToMain(List<Region> batch, LongConsumer dirtyRunner) {
+-        if (batch.isEmpty()) {
+-            return;
+-        }
+-        dispatchedBatches.incrementAndGet();
+-
+-        if (batch.size() == 1) {
+-            try {
+-                pool.submit(() -> runWorkerStage(batch.get(0))).get();
+-            } catch (Throwable t) {
+-                engine.metrics.taskFailed.increment();
+-                t.printStackTrace();
+-            }
+-        } else {
+-            List<Callable<Void>> calls = new ArrayList<>(batch.size());
+-            for (Region r : batch) {
+-                calls.add(() -> {
+-                    runWorkerStage(r);
+-                    return null;
+-                });
+-            }
+-            try {
+-                List<Future<Void>> futures = pool.invokeAll(calls);
+-                for (Future<Void> f : futures) {
+-                    f.get();
+-                }
+-            } catch (Throwable t) {
+-                engine.metrics.taskFailed.increment();
+-                t.printStackTrace();
+-            }
+-        }
+-
+-        drainOnMain(dirtyRunner);
+-    }
+-
+-    private void runWorkerStage(Region r) {
+-        if (r.closed || r.state != RegionState.ACTIVE) {
+-            return;
+-        }
+-        ReentrantLock lock = regionLocks.computeIfAbsent(r.id, id -> new ReentrantLock());
+-        if (!lock.tryLock()) {
+-            // Bảo vệ chống xung đột ghi chéo nếu có worker khác đang giữ region này
+-            conflictGuards.incrementAndGet();
+-            lock.lock();
+-        }
+-        WORKER_REGION.set(r);
+-        try {
+-            List<RelayedTask> local = new ArrayList<>();
+-
+-            int n = 0;
+-            Handoff h;
+-            while (n < RegionDriver.DRAIN_BUDGET && (h = r.inbox.poll()) != null) {
+-                n++;
+-                workerReceived.incrementAndGet();
+-                local.add(new RelayedTask(r, h.chunkKey(), seqGen.getAndIncrement(), h, 0L, false));
+-            }
+-            if (!r.inbox.isEmpty()) {
+-                engine.active.add(r);
+-            }
+-
+-            if (!r.dirty.isEmpty() && !r.closed) {
+-                int dn = 0;
+-                var it = r.dirty.iterator();
+-                while (it.hasNext() && dn < RegionDriver.DIRTY_BUDGET) {
+-                    long pos = it.nextLong();
+-                    it.remove();
+-                    dn++;
+-                    workerReceived.incrementAndGet();
+-                    local.add(new RelayedTask(r, pos, seqGen.getAndIncrement(), null, pos, true));
+-                }
+-                if (!r.dirty.isEmpty()) {
+-                    engine.active.add(r);
+-                }
+-            }
+-
+-            if (local.size() > 1) {
+-                local.sort(RelayedTask.ORDER);
+-            }
+-            workerSorted.addAndGet(local.size());
+-
+-            // Không xử lý gì trên worker: đẩy toàn bộ sang queue của Main thread
+-            for (RelayedTask item : local) {
+-                mainRelayQueue.add(item);
+-                relayedToMain.incrementAndGet();
+-            }
+-        } finally {
+-            WORKER_REGION.remove();
+-            lock.unlock();
+-        }
+-    }
+-
+-    /** Chạy trên Main thread: rút các task đã được worker sắp xếp và thực thi an toàn. */
+-    private void drainOnMain(LongConsumer dirtyRunner) {
+-        RelayedTask item;
+-        while ((item = mainRelayQueue.poll()) != null) {
+-            Region owner = item.region();
+-            if (owner.closed || owner.state != RegionState.ACTIVE) {
+-                if (!item.isDirty() && item.handoff() != null) {
+-                    engine.send(item.handoff());
+-                }
+-                continue;
+-            }
+-            Region prev = engine.acting();
+-            engine.setActing(owner);
+-            try {
+-                if (item.isDirty()) {
+-                    dirtyRunner.accept(item.dirtyPos());
+-                    engine.metrics.dirtyDrained.increment();
+-                } else if (item.handoff() != null) {
+-                    item.handoff().run(owner);
+-                    engine.metrics.routed.increment();
+-                }
+-                executedOnMain.incrementAndGet();
+-            } catch (Throwable t) {
+-                engine.metrics.taskFailed.increment();
+-                t.printStackTrace();
+-            } finally {
+-                engine.setActing(prev);
+-            }
+-        }
+-    }
+-
+-    public String stats() {
+-        return "batches=" + dispatchedBatches.get()
+-                + " workerRecv=" + workerReceived.get()
+-                + " sorted=" + workerSorted.get()
+-                + " relayed=" + relayedToMain.get()
+-                + " mainExec=" + executedOnMain.get()
+-                + " conflicts=" + conflictGuards.get();
+-    }
+-
+-    public void shutdown() {
+-        pool.shutdownNow();
+-        regionLocks.clear();
+-        mainRelayQueue.clear();
+-    }
+-}
+diff -ruN a/java/Thanhhoa/mt_region/event/RegionEvents.java b2/java/Thanhhoa/mt_region/event/RegionEvents.java
+--- a/java/Thanhhoa/mt_region/event/RegionEvents.java	2026-12-04 10:57:37.665605382 +0000
++++ b2/java/Thanhhoa/mt_region/event/RegionEvents.java	2026-12-04 11:02:48.656613023 +0000
+@@ -12,6 +12,7 @@
+ import net.neoforged.fml.common.EventBusSubscriber;
+ import net.neoforged.neoforge.event.RegisterCommandsEvent;
+ import net.neoforged.neoforge.event.level.ChunkEvent;
++import net.neoforged.neoforge.event.server.ServerStoppingEvent;
+ import net.neoforged.neoforge.event.tick.ServerTickEvent;
+ import org.slf4j.Logger;
+ 
+@@ -58,6 +59,17 @@
+             }
+         }
+     }
++
++    /** Server dừng: tắt worker pool của từng level (tránh rò thread khi đổi world ở integrated server). */
++    @SubscribeEvent
++    public static void onServerStopping(ServerStoppingEvent event) {
++        for (ServerLevel level : event.getServer().getAllLevels()) {
++            RegionManager m = managerOf(level);
++            if (m != null && m.driver() != null) {
++                m.driver().shutdown();
++            }
++        }
++    }
+ 
+     @SubscribeEvent
+     public static void onChunkLoad(ChunkEvent.Load event) {
+diff -ruN a/java/Thanhhoa/mt_region/mixin/BlockEntityTickRegionMixin.java b2/java/Thanhhoa/mt_region/mixin/BlockEntityTickRegionMixin.java
+--- a/java/Thanhhoa/mt_region/mixin/BlockEntityTickRegionMixin.java	2026-12-04 10:57:37.665770701 +0000
++++ b2/java/Thanhhoa/mt_region/mixin/BlockEntityTickRegionMixin.java	2026-12-04 11:02:48.708706842 +0000
+@@ -5,13 +5,16 @@
+ import Thanhhoa.mt_region.core.gate.RegionGateProvider;
+ import Thanhhoa.mt_region.core.region.Region;
+ import Thanhhoa.mt_region.core.region.RegionEngine;
++import Thanhhoa.mt_region.manager.RegionManager;
+ import net.minecraft.server.level.ServerLevel;
+ import net.minecraft.world.level.ChunkPos;
+ import net.minecraft.world.level.Level;
+ import net.minecraft.world.level.block.entity.TickingBlockEntity;
+ import org.spongepowered.asm.mixin.Mixin;
+ import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Inject;
+ import org.spongepowered.asm.mixin.injection.Redirect;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+ 
+ /**
+  * Mục 15.2: Phân vùng và đẩy BlockEntity tick sang worker của Region sở hữu.
+@@ -57,7 +60,23 @@
+             return;
+         }
+ 
+-        // Đẩy sang Region chủ chunk để chạy song song trên worker pool
++        // Main đang duyệt danh sách ticker vanilla: chỉ phân loại, xếp vào hàng đợi BE của region chủ chunk.
++        // Thân tick chạy nguyên trên worker của region ở barrier PHASE_BLOCK_ENTITY (cuối tickBlockEntities).
++        if (acting == null) {
++            Runnable work = () -> {
++                if (ticker.isRemoved()) {
++                    return;
++                }
++                gate.touchChunk(chunkKey);
++                ticker.tick();
++            };
++            if (gate.engine().enqueuePhase(RegionEngine.PHASE_BLOCK_ENTITY, chunkKey, work)) {
++                gate.engine().metrics.routed.increment();
++                return;
++            }
++        }
++
++        // Đường Handoff: chỉ còn dùng khi region chưa sẵn sàng / gọi từ worker khác.
+         boolean sent = gate.post(new Handoff() {
+             @Override
+             public long chunkKey() {
+@@ -73,7 +92,21 @@
+         if (sent) {
+             gate.engine().metrics.routed.increment();
+         } else {
++            // Chunk chưa đăng ký: tick tại chỗ thay vì làm mất tick của block entity.
+             gate.engine().metrics.dropped.increment();
++            ticker.tick();
++        }
++    }
++
++    /** Barrier PHASE_BLOCK_ENTITY: chạy xong mọi hàng đợi BE của region trước khi tickBlockEntities kết thúc. */
++    @Inject(method = "tickBlockEntities", at = @At("TAIL"))
++    private void mt_region$flushBlockEntityPhase(CallbackInfo ci) {
++        if (!(((Object) this) instanceof ServerLevel) || !(this instanceof RegionGateProvider provider)) {
++            return;
++        }
++        RegionManager m = provider.mt_region$getManager();
++        if (m != null && m.driver() != null) {
++            m.driver().runPhase(RegionEngine.PHASE_BLOCK_ENTITY);
+         }
+     }
+ }
+diff -ruN a/java/Thanhhoa/mt_region/mixin/EntityTickRegionMixin.java b2/java/Thanhhoa/mt_region/mixin/EntityTickRegionMixin.java
+--- a/java/Thanhhoa/mt_region/mixin/EntityTickRegionMixin.java	2026-12-04 10:57:37.665779444 +0000
++++ b2/java/Thanhhoa/mt_region/mixin/EntityTickRegionMixin.java	2026-12-04 11:02:48.708057475 +0000
+@@ -57,8 +57,35 @@
+             return;
+         }
+ 
+-        // Đẩy sang Region chủ chunk để chạy song song trên worker (từ Server thread hoặc chuyển vùng từ worker khác)
+         ServerLevel self = (ServerLevel) (Object) this;
++
++        // Main đang duyệt vòng entity vanilla: chỉ phân loại, xếp vào hàng đợi entity của region chủ chunk.
++        // Thân tick chạy nguyên trên worker của region ở barrier PHASE_ENTITY (không Handoff, không inbox).
++        if (acting == null) {
++            Runnable work = () -> {
++                if (entity.isRemoved()) {
++                    return;
++                }
++                Region cur = gate.engine().acting();
++                if (cur != null) {
++                    cur.trackEntity(entity.getId(), chunkKey);
++                }
++                gate.touchChunk(chunkKey);
++                RELAYING.set(Boolean.TRUE);
++                try {
++                    self.tickNonPassenger(entity);
++                } finally {
++                    RELAYING.set(Boolean.FALSE);
++                }
++            };
++            if (gate.engine().enqueuePhase(RegionEngine.PHASE_ENTITY, chunkKey, work)) {
++                gate.engine().metrics.routed.increment();
++                ci.cancel();
++                return;
++            }
++        }
++
++        // Đường Handoff: chỉ còn dùng cho entity chuyển sang region khác (từ worker) hoặc region chưa sẵn sàng.
+         boolean sent = gate.transferEntity(entity.getId(), chunkKey, () -> {
+             RELAYING.set(Boolean.TRUE);
+             try {
+@@ -70,9 +97,11 @@
+ 
+         if (sent) {
+             gate.engine().metrics.routed.increment();
++            ci.cancel();
+         } else {
++            // Chunk chưa đăng ký (chưa load xong / ngoài engine): fail-open như owns(), tick tại chỗ.
++            // Trước đây nhánh này cancel nên entity không bao giờ được tick.
+             gate.engine().metrics.dropped.increment();
+         }
+-        ci.cancel();
+     }
+ }
+diff -ruN a/java/Thanhhoa/mt_region/mixin/LevelWriteGuardMixin.java b2/java/Thanhhoa/mt_region/mixin/LevelWriteGuardMixin.java
+--- a/java/Thanhhoa/mt_region/mixin/LevelWriteGuardMixin.java	2026-12-04 10:57:37.665719780 +0000
++++ b2/java/Thanhhoa/mt_region/mixin/LevelWriteGuardMixin.java	2026-12-04 11:02:48.712587741 +0000
+@@ -164,6 +164,12 @@
+         }
+         long chunkKey = ChunkPos.asLong(ticker.getPos());
+         if (gate.owns(chunkKey)) {
++            if (RegionEngine.MULTI_THREAD_ENABLED && RegionEngine.isRegionWorker()) {
++                // Nhiều worker cùng add vào pendingBlockEntityTickers (ArrayList) sẽ race: để Main thêm ở đầu tick sau.
++                Level selfLevel = (Level) (Object) this;
++                gate.defer(1, () -> selfLevel.addBlockEntityTicker(ticker));
++                ci.cancel();
++            }
+             return;
+         }
+         Level self = (Level) (Object) this;
+diff -ruN a/java/Thanhhoa/mt_region/mixin/ServerLevelScheduledTickMixin.java b2/java/Thanhhoa/mt_region/mixin/ServerLevelScheduledTickMixin.java
+--- a/java/Thanhhoa/mt_region/mixin/ServerLevelScheduledTickMixin.java	2026-12-04 10:57:37.665802154 +0000
++++ b2/java/Thanhhoa/mt_region/mixin/ServerLevelScheduledTickMixin.java	2026-12-04 11:02:48.711711826 +0000
+@@ -9,6 +9,7 @@
+ import net.minecraft.server.level.ServerLevel;
+ import net.minecraft.world.level.ChunkPos;
+ import net.minecraft.world.level.block.Block;
++import net.minecraft.world.level.chunk.LevelChunk;
+ import net.minecraft.world.level.material.Fluid;
+ import org.spongepowered.asm.mixin.Mixin;
+ import org.spongepowered.asm.mixin.Shadow;
+@@ -31,6 +32,31 @@
+     @Shadow
+     protected abstract void tickFluid(BlockPos pos, Fluid fluid);
+ 
++    @Shadow
++    public abstract void tickChunk(LevelChunk chunk, int randomTickSpeed);
++
++    /**
++     * Random tick theo chunk: Main chỉ xếp chunk vào hàng đợi RANDOM của region chủ,
++     * worker của region tự chạy tickChunk ở barrier (trước blockEvents, đúng vị trí vanilla).
++     * Không touchChunk: random tick chạy ở mọi chunk mọi tick, sẽ làm region không bao giờ nhả cạnh/tách.
++     */
++    @Inject(method = "tickChunk", at = @At("HEAD"), cancellable = true)
++    private void mt_region$dispatchTickChunk(LevelChunk chunk, int randomTickSpeed, CallbackInfo ci) {
++        if (!RegionEngine.MULTI_THREAD_ENABLED || !(this instanceof RegionGateProvider provider)) {
++            return;
++        }
++        RegionGate gate = provider.mt_region$getGate();
++        if (gate == null || !gate.engine().isLive() || gate.engine().acting() != null) {
++            return; // trên worker (đã trong region) hoặc engine chưa chạy: tick tại chỗ như vanilla
++        }
++        long chunkKey = chunk.getPos().toLong();
++        Runnable work = () -> tickChunk(chunk, randomTickSpeed);
++        if (gate.engine().enqueuePhase(RegionEngine.PHASE_RANDOM, chunkKey, work)) {
++            gate.engine().metrics.routed.increment();
++            ci.cancel();
++        }
++    }
++
+     @Inject(method = "tickBlock", at = @At("HEAD"), cancellable = true)
+     private void mt_region$dispatchTickBlock(BlockPos pos, Block block, CallbackInfo ci) {
+         if (RELAYING_SCHEDULED.get() || !RegionEngine.MULTI_THREAD_ENABLED) {
+@@ -50,6 +76,22 @@
+             return;
+         }
+         BlockPos immutable = pos.immutable();
++        if (acting == null) {
++            Runnable work = () -> {
++                gate.touchChunk(chunkKey);
++                RELAYING_SCHEDULED.set(Boolean.TRUE);
++                try {
++                    tickBlock(immutable, block);
++                } finally {
++                    RELAYING_SCHEDULED.set(Boolean.FALSE);
++                }
++            };
++            if (gate.engine().enqueuePhase(RegionEngine.PHASE_SCHEDULED, chunkKey, work)) {
++                gate.engine().metrics.routed.increment();
++                ci.cancel();
++                return;
++            }
++        }
+         boolean sent = gate.post(new Handoff() {
+             @Override
+             public long chunkKey() {
+@@ -68,10 +110,11 @@
+         });
+         if (sent) {
+             gate.engine().metrics.routed.increment();
++            ci.cancel();
+         } else {
++            // Chunk chưa đăng ký: để vanilla chạy tại chỗ, không nuốt scheduled tick.
+             gate.engine().metrics.dropped.increment();
+         }
+-        ci.cancel();
+     }
+ 
+     @Inject(method = "tickFluid", at = @At("HEAD"), cancellable = true)
+@@ -93,6 +136,22 @@
+             return;
+         }
+         BlockPos immutable = pos.immutable();
++        if (acting == null) {
++            Runnable work = () -> {
++                gate.touchChunk(chunkKey);
++                RELAYING_SCHEDULED.set(Boolean.TRUE);
++                try {
++                    tickFluid(immutable, fluid);
++                } finally {
++                    RELAYING_SCHEDULED.set(Boolean.FALSE);
++                }
++            };
++            if (gate.engine().enqueuePhase(RegionEngine.PHASE_SCHEDULED, chunkKey, work)) {
++                gate.engine().metrics.routed.increment();
++                ci.cancel();
++                return;
++            }
++        }
+         boolean sent = gate.post(new Handoff() {
+             @Override
+             public long chunkKey() {
+@@ -111,9 +170,10 @@
+         });
+         if (sent) {
+             gate.engine().metrics.routed.increment();
++            ci.cancel();
+         } else {
++            // Chunk chưa đăng ký: để vanilla chạy tại chỗ, không nuốt scheduled tick.
+             gate.engine().metrics.dropped.increment();
+         }
+-        ci.cancel();
+     }
+ }
+diff -ruN a/java/Thanhhoa/mt_region/mixin/ServerLevelTickPhaseMixin.java b2/java/Thanhhoa/mt_region/mixin/ServerLevelTickPhaseMixin.java
+--- a/java/Thanhhoa/mt_region/mixin/ServerLevelTickPhaseMixin.java	2026-12-04 10:57:37.665811831 +0000
++++ b2/java/Thanhhoa/mt_region/mixin/ServerLevelTickPhaseMixin.java	2026-12-04 11:02:48.712459601 +0000
+@@ -1,6 +1,7 @@
+ package Thanhhoa.mt_region.mixin;
+ 
+ import Thanhhoa.mt_region.core.gate.RegionGateProvider;
++import Thanhhoa.mt_region.core.region.RegionEngine;
+ import Thanhhoa.mt_region.manager.RegionManager;
+ import net.minecraft.server.level.ServerLevel;
+ import org.spongepowered.asm.mixin.Mixin;
+@@ -11,10 +12,13 @@
+ 
+ /**
+  * Micro-drain giữa các pha của {@link ServerLevel#tick} để rút {@link Thanhhoa.mt_region.core.region.ChunkInbox}
+- * và {@code Region.inbox} 3 lần/tick thay vì chỉ chờ tới cuối tick ({@code ServerTickEvent.Post}).
++ * và {@code Region.inbox} 4 lần/tick thay vì chỉ chờ tới cuối tick ({@code ServerTickEvent.Post}).
++ * Mỗi lần rút chạy trên worker, Main chỉ chờ barrier.
+  *
+  * <ol>
+- *   <li>Sau {@code runBlockEvents()} (trước vòng Entity).</li>
++ *   <li>Trước {@code runBlockEvents()}: chạy các scheduled block/fluid tick đã được đẩy sang region
++ *       (đúng thứ tự vanilla: blockTicks/fluidTicks xong rồi mới tới blockEvents).</li>
++ *   <li>Sau {@code runBlockEvents()} (trước vòng Entity): hệ quả của block events.</li>
+  *   <li>Trước {@code tickBlockEntities()} (sau vòng Entity).</li>
+  *   <li>Cuối tick trong {@code RegionEvents.onServerTick} (chạy {@code driver.tick(now)} đầy đủ).</li>
+  * </ol>
+@@ -27,6 +31,20 @@
+         at = @At(
+             value = "INVOKE",
+             target = "Lnet/minecraft/server/level/ServerLevel;runBlockEvents()V",
++            shift = At.Shift.BEFORE
++        )
++    )
++    private void mt_region$microDrainBeforeBlockEvents(CallbackInfo ci) {
++        // scheduled tick (đã bucket lúc blockTicks/fluidTicks) rồi tới random tick (chunkSource), đúng thứ tự vanilla.
++        mt_region$runPhases(RegionEngine.PHASE_SCHEDULED, RegionEngine.PHASE_RANDOM);
++        mt_region$microDrain();
++    }
++
++    @Inject(
++        method = "tick",
++        at = @At(
++            value = "INVOKE",
++            target = "Lnet/minecraft/server/level/ServerLevel;runBlockEvents()V",
+             shift = At.Shift.AFTER
+         )
+     )
+@@ -43,10 +61,24 @@
+         )
+     )
+     private void mt_region$microDrainBeforeBlockEntities(CallbackInfo ci) {
++        // vòng entity vanilla vừa xếp xong: region tự tick entity của mình.
++        mt_region$runPhases(RegionEngine.PHASE_ENTITY);
+         mt_region$microDrain();
+     }
+ 
+     @Unique
++    private void mt_region$runPhases(int... phases) {
++        if (this instanceof RegionGateProvider provider) {
++            RegionManager m = provider.mt_region$getManager();
++            if (m != null && m.driver() != null) {
++                for (int phase : phases) {
++                    m.driver().runPhase(phase);
++                }
++            }
++        }
++    }
++
++    @Unique
+     private void mt_region$microDrain() {
+         if (this instanceof RegionGateProvider provider) {
+             RegionManager m = provider.mt_region$getManager();

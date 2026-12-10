@@ -1,0 +1,93 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "type": "java",
+      "request": "launch",
+      "name": "Client",
+      "presentation": {
+        "group": "Mod Development - MT_Region",
+        "order": 0
+      },
+      "projectName": "MT_Region",
+      "mainClass": "net.neoforged.devlaunch.Main",
+      "args": [
+        "@D:\\meme\\meme\\MT_Region\\build\\moddev\\clientRunProgramArgs.txt"
+      ],
+      "vmArgs": [
+        "@D:\\meme\\meme\\MT_Region\\build\\moddev\\clientRunVmArgs.txt",
+        "-Dfml.modFolders\u003dmt_region%%D:\\meme\\meme\\MT_Region\\bin\\main"
+      ],
+      "cwd": "${workspaceFolder}\\run",
+      "env": {},
+      "console": "internalConsole",
+      "shortenCommandLine": "none"
+    },
+    {
+      "type": "java",
+      "request": "launch",
+      "name": "Data",
+      "presentation": {
+        "group": "Mod Development - MT_Region",
+        "order": 1
+      },
+      "projectName": "MT_Region",
+      "mainClass": "net.neoforged.devlaunch.Main",
+      "args": [
+        "@D:\\meme\\meme\\MT_Region\\build\\moddev\\dataRunProgramArgs.txt"
+      ],
+      "vmArgs": [
+        "@D:\\meme\\meme\\MT_Region\\build\\moddev\\dataRunVmArgs.txt",
+        "-Dfml.modFolders\u003dmt_region%%D:\\meme\\meme\\MT_Region\\bin\\main"
+      ],
+      "cwd": "${workspaceFolder}\\run",
+      "env": {},
+      "console": "internalConsole",
+      "shortenCommandLine": "none"
+    },
+    {
+      "type": "java",
+      "request": "launch",
+      "name": "GameTestServer",
+      "presentation": {
+        "group": "Mod Development - MT_Region",
+        "order": 2
+      },
+      "projectName": "MT_Region",
+      "mainClass": "net.neoforged.devlaunch.Main",
+      "args": [
+        "@D:\\meme\\meme\\MT_Region\\build\\moddev\\gameTestServerRunProgramArgs.txt"
+      ],
+      "vmArgs": [
+        "@D:\\meme\\meme\\MT_Region\\build\\moddev\\gameTestServerRunVmArgs.txt",
+        "-Dfml.modFolders\u003dmt_region%%D:\\meme\\meme\\MT_Region\\bin\\main"
+      ],
+      "cwd": "${workspaceFolder}\\run",
+      "env": {},
+      "console": "internalConsole",
+      "shortenCommandLine": "none"
+    },
+    {
+      "type": "java",
+      "request": "launch",
+      "name": "Server",
+      "presentation": {
+        "group": "Mod Development - MT_Region",
+        "order": 3
+      },
+      "projectName": "MT_Region",
+      "mainClass": "net.neoforged.devlaunch.Main",
+      "args": [
+        "@D:\\meme\\meme\\MT_Region\\build\\moddev\\serverRunProgramArgs.txt"
+      ],
+      "vmArgs": [
+        "@D:\\meme\\meme\\MT_Region\\build\\moddev\\serverRunVmArgs.txt",
+        "-Dfml.modFolders\u003dmt_region%%D:\\meme\\meme\\MT_Region\\bin\\main"
+      ],
+      "cwd": "${workspaceFolder}\\run",
+      "env": {},
+      "console": "internalConsole",
+      "shortenCommandLine": "none"
+    }
+  ]
+}

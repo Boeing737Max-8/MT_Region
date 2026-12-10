@@ -1,0 +1,103 @@
+diff -ruN a7/java/Thanhhoa/mt_region/core/region/RegionMetrics.java b7/java/Thanhhoa/mt_region/core/region/RegionMetrics.java
+--- a7/java/Thanhhoa/mt_region/core/region/RegionMetrics.java	2026-12-05 09:59:16.876891770 +0000
++++ b7/java/Thanhhoa/mt_region/core/region/RegionMetrics.java	2026-12-05 09:59:16.911323350 +0000
+@@ -35,6 +35,39 @@
+     public final LongAdder unloads = new LongAdder();
+     public final LongAdder drainCapHit = new LongAdder();
+ 
++    // ---- đo barrier (Main chờ worker): để phân biệt "chờ vì việc nặng" / "mất cân bằng" / "tốn đồng bộ" ----
++    /** Số lần Main chờ một barrier. */
++    public final LongAdder barriers = new LongAdder();
++    /** Tổng thời gian Main chờ (ns), tính từ lúc giao việc tới lúc latch về 0. */
++    public final LongAdder barrierWallNanos = new LongAdder();
++    /** Tổng (theo barrier) thời gian bận của worker bận nhất = đường găng (ns). */
++    public final LongAdder barrierCriticalNanos = new LongAdder();
++    /** Tổng thời gian bận của mọi worker (ns). */
++    public final LongAdder barrierBusyNanos = new LongAdder();
++    /** Tổng số worker được đánh thức. */
++    public final LongAdder barrierWorkers = new LongAdder();
++    /** Tổng số region được xử lý trong các barrier. */
++    public final LongAdder barrierRegions = new LongAdder();
++
++    /** Tóm tắt barrier: wall = Main chờ, critical = worker bận nhất, busy = bình quân tổng việc mỗi barrier. */
++    public String barrierSummary() {
++        long n = barriers.sum();
++        if (n == 0) {
++            return "BARRIER n=0";
++        }
++        long wall = barrierWallNanos.sum();
++        long crit = barrierCriticalNanos.sum();
++        long busy = barrierBusyNanos.sum();
++        long workers = barrierWorkers.sum();
++        return String.format(java.util.Locale.ROOT,
++                "BARRIER n=%d avgWall=%dus avgCritical=%dus overhead=%dus avgBusySum=%dus avgWorkers=%.1f avgRegions=%.1f"
++                        + " utilization=%.0f%% totalWait=%dms",
++                n, wall / n / 1000, crit / n / 1000, Math.max(0L, wall - crit) / n / 1000, busy / n / 1000,
++                workers / (double) n, barrierRegions.sum() / (double) n,
++                workers == 0 || wall == 0 ? 0.0 : 100.0 * busy / ((double) wall * workers / n),
++                wall / 1_000_000L);
++    }
++
+     public String snapshot() {
+         return "SAME=" + sameRegion.sum()
+                 + " MERGE_REQ=" + mergeReq.sum()
+@@ -63,6 +96,7 @@
+                 + " DIRTY_DRAINED=" + dirtyDrained.sum()
+                 + " HINT_MERGES=" + hintMerges.sum()
+                 + " UNLOADS=" + unloads.sum()
+-                + " DRAIN_CAP_HIT=" + drainCapHit.sum();
++                + " DRAIN_CAP_HIT=" + drainCapHit.sum()
++                + " | " + barrierSummary();
+     }
+ }
+diff -ruN a7/java/Thanhhoa/mt_region/core/region/RegionScheduler.java b7/java/Thanhhoa/mt_region/core/region/RegionScheduler.java
+--- a7/java/Thanhhoa/mt_region/core/region/RegionScheduler.java	2026-12-05 09:59:16.877015302 +0000
++++ b7/java/Thanhhoa/mt_region/core/region/RegionScheduler.java	2026-12-05 09:59:16.911762981 +0000
+@@ -31,6 +31,9 @@
+     private final Consumer<Region> worker;
+     private final int threads;
+     private final AtomicInteger nextIdx = new AtomicInteger();
++    // Số liệu một barrier (chỉ Main gọi runParallelBatch nên dùng chung field là an toàn, mỗi lần gọi reset lại).
++    private final java.util.concurrent.atomic.AtomicLong busySum = new java.util.concurrent.atomic.AtomicLong();
++    private final java.util.concurrent.atomic.AtomicLong busyMax = new java.util.concurrent.atomic.AtomicLong();
+ 
+     public RegionScheduler(RegionEngine engine, Consumer<Region> worker, int threads) {
+         this.engine = engine;
+@@ -62,15 +65,23 @@
+         }
+         int workerCount = Math.min(threads, n);
+         nextIdx.set(0);
++        busySum.set(0L);
++        busyMax.set(0L);
++        long t0 = System.nanoTime();
+         CountDownLatch latch = new CountDownLatch(workerCount);
+         for (int w = 0; w < workerCount; w++) {
+             pool.execute(() -> {
++                long busy = 0L;
+                 try {
+                     int idx;
+                     while ((idx = nextIdx.getAndIncrement()) < n) {
++                        long s = System.nanoTime();
+                         runOne(batch.get(idx), work);
++                        busy += System.nanoTime() - s;
+                     }
+                 } finally {
++                    busySum.addAndGet(busy);
++                    busyMax.accumulateAndGet(busy, Math::max);
+                     latch.countDown();
+                 }
+             });
+@@ -87,6 +98,13 @@
+         if (interrupted) {
+             Thread.currentThread().interrupt();
+         }
++        RegionMetrics m = engine.metrics;
++        m.barriers.increment();
++        m.barrierWallNanos.add(System.nanoTime() - t0);
++        m.barrierCriticalNanos.add(busyMax.get());
++        m.barrierBusyNanos.add(busySum.get());
++        m.barrierWorkers.add(workerCount);
++        m.barrierRegions.add(n);
+     }
+ 
+     private void runOne(Region r, Consumer<Region> work) {

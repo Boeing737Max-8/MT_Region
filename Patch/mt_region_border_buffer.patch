@@ -1,0 +1,435 @@
+diff -ruN a10/java/Thanhhoa/mt_region/core/region/BorderBuffer.java b10/java/Thanhhoa/mt_region/core/region/BorderBuffer.java
+--- a10/java/Thanhhoa/mt_region/core/region/BorderBuffer.java	1970-01-01 00:00:00.000000000 +0000
++++ b10/java/Thanhhoa/mt_region/core/region/BorderBuffer.java	2026-12-07 05:07:30.416539491 +0000
+@@ -0,0 +1,81 @@
++package Thanhhoa.mt_region.core.region;
++
++import java.util.Arrays;
++
++/**
++ * Bảng đệm gọn RAM cho các bản ghi chéo biên (neighbor update / shape update).
++ *
++ * <p>Mỗi bản ghi chỉ là 20 byte (hai long vị trí đích/nguồn + một int meta) trong ba mảng nguyên thủy tái sử dụng,
++ * thay cho một object Handoff + nút hàng đợi + hai BlockPos (ước lượng hàng trăm byte và tạo rác mỗi tin).
++ * Không có khóa: mỗi bảng chỉ có một bên ghi tại một thời điểm (worker của region nguồn khi chạy barrier, hoặc Main
++ * khi tráo giữa các barrier) và bên đọc chỉ đọc sau khi bên ghi đã xong (qua barrier của executor).
++ */
++public final class BorderBuffer {
++    private static final int MIN_CAP = 32;
++    private static final int SHRINK_CHECK_EVERY = 256;
++
++    private long[] target = new long[MIN_CAP];
++    private long[] source = new long[MIN_CAP];
++    private int[] meta = new int[MIN_CAP];
++    private int size;
++    private int peak;
++    private int clears;
++
++    public void add(long t, long s, int m) {
++        if (size == target.length) {
++            resize(size << 1);
++        }
++        target[size] = t;
++        source[size] = s;
++        meta[size] = m;
++        size++;
++    }
++
++    public int size() {
++        return size;
++    }
++
++    public long target(int i) {
++        return target[i];
++    }
++
++    public long source(int i) {
++        return source[i];
++    }
++
++    public int meta(int i) {
++        return meta[i];
++    }
++
++    public void set(int i, long t, long s, int m) {
++        target[i] = t;
++        source[i] = s;
++        meta[i] = m;
++    }
++
++    public void truncate(int n) {
++        size = n;
++    }
++
++    /** Xóa nội dung, giữ mảng để dùng lại; định kỳ co mảng nếu đỉnh dùng gần đây nhỏ hơn nhiều so với dung lượng. */
++    public void clear() {
++        if (size > peak) {
++            peak = size;
++        }
++        size = 0;
++        if (++clears >= SHRINK_CHECK_EVERY) {
++            clears = 0;
++            int cap = target.length;
++            if (cap > 1024 && peak < (cap >> 3)) {
++                resize(Math.max(MIN_CAP, Integer.highestOneBit(Math.max(1, peak)) << 2));
++            }
++            peak = 0;
++        }
++    }
++
++    private void resize(int cap) {
++        target = Arrays.copyOf(target, cap);
++        source = Arrays.copyOf(source, cap);
++        meta = Arrays.copyOf(meta, cap);
++    }
++}
+diff -ruN a10/java/Thanhhoa/mt_region/core/region/Region.java b10/java/Thanhhoa/mt_region/core/region/Region.java
+--- a10/java/Thanhhoa/mt_region/core/region/Region.java	2026-12-07 05:07:30.393199791 +0000
++++ b10/java/Thanhhoa/mt_region/core/region/Region.java	2026-12-07 05:07:30.416854094 +0000
+@@ -68,6 +68,38 @@
+     /** Dấu của stage gần nhất đã gom region này (chỉ Main đọc/ghi) để không thêm trùng vào batch. */
+     public int stageEpoch;
+ 
++    // ---- bảng đệm chéo biên (cấp phát lười, chỉ region có tin chéo biên mới tốn RAM) ----
++    /** Tin gửi đi: chỉ worker đang chạy region này ghi trong barrier, Main đọc rồi xóa ở exchangeBorders. */
++    private BorderBuffer borderOut;
++    /** Tin nhận: chỉ Main ghi giữa các barrier (exchange/settle), chỉ worker của region này đọc trong barrier. */
++    private BorderBuffer borderIn;
++
++    public BorderBuffer borderOut() {
++        BorderBuffer b = borderOut;
++        if (b == null) {
++            b = new BorderBuffer();
++            borderOut = b;
++        }
++        return b;
++    }
++
++    public BorderBuffer borderOutOrNull() {
++        return borderOut;
++    }
++
++    public BorderBuffer borderIn() {
++        BorderBuffer b = borderIn;
++        if (b == null) {
++            b = new BorderBuffer();
++            borderIn = b;
++        }
++        return b;
++    }
++
++    public BorderBuffer borderInOrNull() {
++        return borderIn;
++    }
++
+     /** Hàng đợi của một pha (RegionEngine.PHASE_*). */
+     public ArrayList<Runnable> phaseList(int phase) {
+         return switch (phase) {
+diff -ruN a10/java/Thanhhoa/mt_region/core/region/RegionDriver.java b10/java/Thanhhoa/mt_region/core/region/RegionDriver.java
+--- a10/java/Thanhhoa/mt_region/core/region/RegionDriver.java	2026-12-07 05:07:30.394675946 +0000
++++ b10/java/Thanhhoa/mt_region/core/region/RegionDriver.java	2026-12-07 05:07:30.419282859 +0000
+@@ -223,6 +223,7 @@
+         final int p0 = stage == STAGE_PRE ? RegionEngine.PHASE_SCHEDULED : RegionEngine.PHASE_ENTITY;
+         final int p1 = stage == STAGE_PRE ? RegionEngine.PHASE_RANDOM : RegionEngine.PHASE_BLOCK_ENTITY;
+         engine.resetActing();
++        engine.exchangeBorders(); // chuyển bản ghi chéo biên của stage trước sang region đích (một stage trễ, cố định)
+         final int epoch = ++stageEpoch;
+         stageBuf.clear();
+         // 1. region có hàng đợi tick trong các pha của stage
+@@ -256,6 +257,24 @@
+                 stageBuf.add(r);
+             }
+         }
++        // 3. region có bản ghi chéo biên chờ chạy (chỉ cần stage, không cần thêm pass cuối tick)
++        engine.takeBorderRegions(stageTmp);
++        for (int i = 0; i < stageTmp.size(); i++) {
++            Region r = stageTmp.get(i);
++            if (r.closed) {
++                continue;
++            }
++            Region pf = r.pendingForward.get();
++            if (r.state != RegionState.ACTIVE || (pf != null && pf != Region.RETIRING)) {
++                engine.keepBorderPending(r);
++                continue;
++            }
++            if (r.stageEpoch != epoch) {
++                r.stageEpoch = epoch;
++                stageBuf.add(r);
++            }
++        }
++        stageTmp.clear();
+         if (stageBuf.isEmpty()) {
+             return;
+         }
+@@ -272,6 +291,9 @@
+         boolean merging = pf != null && pf != Region.RETIRING;
+         engine.setActing(r);
+         try {
++            if (!merging) {
++                engine.drainBorderIn(r); // bản ghi chéo biên của stage trước chạy trước mọi việc khác
++            }
+             if (p0 == RegionEngine.PHASE_ENTITY && !merging) {
+                 runRegionWork(r); // hệ quả của block events phải áp trước khi entity chạy
+             }
+diff -ruN a10/java/Thanhhoa/mt_region/core/region/RegionEngine.java b10/java/Thanhhoa/mt_region/core/region/RegionEngine.java
+--- a10/java/Thanhhoa/mt_region/core/region/RegionEngine.java	2026-12-07 05:07:30.391125467 +0000
++++ b10/java/Thanhhoa/mt_region/core/region/RegionEngine.java	2026-12-07 05:07:30.418237614 +0000
+@@ -387,6 +387,167 @@
+         set.clear();
+     }
+ 
++    // ---------------------------------------------------------------- bảng đệm chéo biên (tráo ở barrier)
++
++    /** Chạy một bản ghi biên trên worker của region chủ chunk đích (do RegionNeighborUpdater đăng ký). */
++    @FunctionalInterface
++    public interface BorderRunner {
++        void run(long target, long source, int meta);
++    }
++
++    /** Tắt bằng -Dmt_region.noBufferedBorder=true để quay về Handoff từng task (so sánh / gỡ lỗi). */
++    public static final boolean BUFFERED_BORDER = !Boolean.getBoolean("mt_region.noBufferedBorder");
++
++    private volatile BorderRunner borderRunner;
++    /** Region có bản ghi trong borderOut / borderIn (chỉ Main đọc và xóa; worker chỉ thêm chính region mình vào out). */
++    private final Set<Region> borderOutPending = ConcurrentHashMap.newKeySet();
++    private final Set<Region> borderInPending = ConcurrentHashMap.newKeySet();
++    private final ArrayList<Region> borderScratch = new ArrayList<>();
++
++    public void setBorderRunner(BorderRunner runner) {
++        this.borderRunner = runner;
++    }
++
++    /**
++     * Worker xếp một bản ghi chéo biên vào bảng gửi đi của CHÍNH region mình đang chạy (một bên ghi, không khóa).
++     * Không tạo Handoff, không đếm gợi ý gộp, nên neighbor update chéo biên không còn là lý do để gộp region.
++     * Bản ghi tới tay region đích ở stage kế tiếp (exchangeBorders chạy trên Main giữa hai barrier).
++     * Trả false khi không dùng được (không phải worker, tắt tính năng, engine chưa chạy): caller dùng đường cũ.
++     */
++    public boolean enqueueBorder(long target, long source, int meta) {
++        if (!BUFFERED_BORDER || !MULTI_THREAD_ENABLED || !live || borderRunner == null) {
++            return false;
++        }
++        Region a = acting.get();
++        if (a == null) {
++            return false;
++        }
++        BorderBuffer out = a.borderOut();
++        if (out.size() == 0) {
++            borderOutPending.add(a);
++        }
++        out.add(target, source, meta);
++        metrics.borderQueued.increment();
++        return true;
++    }
++
++    /**
++     * Main, giữa hai barrier: chuyển bản ghi từ bảng gửi đi sang bảng nhận của region chủ chunk đích HIỆN TẠI
++     * (định tuyến theo chunk, nên gộp/tách region không làm lạc tin), theo thứ tự id region nguồn để kết quả
++     * không phụ thuộc lịch chạy của worker. Sau đó rà bảng nhận xem chủ chunk có đổi (gộp/tách/đóng) không.
++     */
++    public void exchangeBorders() {
++        if (borderOutPending.isEmpty() && borderInPending.isEmpty()) {
++            return;
++        }
++        if (!borderOutPending.isEmpty()) {
++            borderScratch.clear();
++            borderScratch.addAll(borderOutPending);
++            borderOutPending.clear();
++            borderScratch.sort(Comparator.comparingLong(r -> r.id));
++            for (int i = 0; i < borderScratch.size(); i++) {
++                BorderBuffer out = borderScratch.get(i).borderOutOrNull();
++                if (out == null) {
++                    continue;
++                }
++                for (int j = 0; j < out.size(); j++) {
++                    routeBorderRecord(out.target(j), out.source(j), out.meta(j));
++                }
++                out.clear();
++            }
++            borderScratch.clear();
++        }
++        settleBorderIn();
++    }
++
++    private void routeBorderRecord(long target, long source, int meta) {
++        Region dest = chunkIndex.regionOf(ChunkPos.asLong(BlockPos.getX(target) >> 4, BlockPos.getZ(target) >> 4));
++        if (dest == null) {
++            metrics.borderDropped.increment();
++            pendingNeighbor.decrementAndGet();
++            return;
++        }
++        dest.borderIn().add(target, source, meta);
++        borderInPending.add(dest);
++    }
++
++    /** Bản ghi nằm ở bảng nhận của region đã đổi chủ (gộp/tách/đóng) thì chuyển sang chủ mới. */
++    private void settleBorderIn() {
++        if (borderInPending.isEmpty()) {
++            return;
++        }
++        borderScratch.clear();
++        borderScratch.addAll(borderInPending);
++        for (int i = 0; i < borderScratch.size(); i++) {
++            Region r = borderScratch.get(i);
++            BorderBuffer in = r.borderInOrNull();
++            if (in == null || in.size() == 0) {
++                borderInPending.remove(r);
++                continue;
++            }
++            int n = in.size();
++            int keep = 0;
++            for (int j = 0; j < n; j++) {
++                long t = in.target(j);
++                long s = in.source(j);
++                int m = in.meta(j);
++                Region owner = chunkIndex.regionOf(ChunkPos.asLong(BlockPos.getX(t) >> 4, BlockPos.getZ(t) >> 4));
++                if (owner == r && !r.closed) {
++                    in.set(keep++, t, s, m);
++                } else if (owner == null) {
++                    metrics.borderDropped.increment();
++                    pendingNeighbor.decrementAndGet();
++                } else {
++                    owner.borderIn().add(t, s, m);
++                    borderInPending.add(owner);
++                }
++            }
++            in.truncate(keep);
++            if (keep == 0) {
++                borderInPending.remove(r);
++            }
++        }
++        borderScratch.clear();
++    }
++
++    /** Lấy (và xóa khỏi tập chờ) các region đang có bản ghi trong bảng nhận. Chỉ gọi trên Main. */
++    public void takeBorderRegions(List<Region> out) {
++        out.clear();
++        if (borderInPending.isEmpty()) {
++            return;
++        }
++        out.addAll(borderInPending);
++        borderInPending.clear();
++    }
++
++    /** Giữ region trong tập chờ khi stage này chưa chạy được nó (đang chờ gộp...). */
++    public void keepBorderPending(Region r) {
++        borderInPending.add(r);
++    }
++
++    /** Worker của region r rút hết bảng nhận ở đầu stage. Chỉ Main ghi vào bảng này, và không trong lúc barrier chạy. */
++    public void drainBorderIn(Region r) {
++        BorderBuffer in = r.borderInOrNull();
++        if (in == null || in.size() == 0) {
++            return;
++        }
++        BorderRunner runner = borderRunner;
++        int n = in.size();
++        for (int i = 0; i < n; i++) {
++            pendingNeighbor.decrementAndGet();
++            try {
++                if (runner != null) {
++                    runner.run(in.target(i), in.source(i), in.meta(i));
++                }
++            } catch (Throwable t) {
++                metrics.taskFailed.increment();
++                LOGGER.error("[MT_Region] bản ghi chéo biên lỗi trong region {}", r.id, t);
++            }
++        }
++        in.clear();
++        metrics.borderDrained.add(n);
++    }
++
+     // ---------------------------------------------------------------- send
+ 
+     private static boolean isStructuralHandoff(Handoff h) {
+diff -ruN a10/java/Thanhhoa/mt_region/core/region/RegionMetrics.java b10/java/Thanhhoa/mt_region/core/region/RegionMetrics.java
+--- a10/java/Thanhhoa/mt_region/core/region/RegionMetrics.java	2026-12-07 05:07:30.391246551 +0000
++++ b10/java/Thanhhoa/mt_region/core/region/RegionMetrics.java	2026-12-07 05:07:30.417500697 +0000
+@@ -35,6 +35,14 @@
+     public final LongAdder unloads = new LongAdder();
+     public final LongAdder drainCapHit = new LongAdder();
+ 
++    // ---- bảng đệm chéo biên ----
++    /** Bản ghi chéo biên đã xếp vào bảng đệm gửi đi. */
++    public final LongAdder borderQueued = new LongAdder();
++    /** Bản ghi chéo biên đã chạy ở region đích. */
++    public final LongAdder borderDrained = new LongAdder();
++    /** Bản ghi bị bỏ vì chunk đích không còn đăng ký (đã unload). */
++    public final LongAdder borderDropped = new LongAdder();
++
+     // ---- đo barrier (Main chờ worker): để phân biệt "chờ vì việc nặng" / "mất cân bằng" / "tốn đồng bộ" ----
+     /** Số lần Main chờ một barrier. */
+     public final LongAdder barriers = new LongAdder();
+@@ -97,6 +105,9 @@
+                 + " HINT_MERGES=" + hintMerges.sum()
+                 + " UNLOADS=" + unloads.sum()
+                 + " DRAIN_CAP_HIT=" + drainCapHit.sum()
++                + " BORDER_QUEUED=" + borderQueued.sum()
++                + " BORDER_DRAINED=" + borderDrained.sum()
++                + " BORDER_DROPPED=" + borderDropped.sum()
+                 + " | " + barrierSummary();
+     }
+ }
+diff -ruN a10/java/Thanhhoa/mt_region/neighbor/RegionNeighborUpdater.java b10/java/Thanhhoa/mt_region/neighbor/RegionNeighborUpdater.java
+--- a10/java/Thanhhoa/mt_region/neighbor/RegionNeighborUpdater.java	2026-12-07 05:07:30.391679430 +0000
++++ b10/java/Thanhhoa/mt_region/neighbor/RegionNeighborUpdater.java	2026-12-07 05:07:30.419903863 +0000
+@@ -39,6 +39,37 @@
+         this.level = level;
+         this.gate = gate;
+         this.fallback = fallback;
++        gate.engine().setBorderRunner(this::runBorderRecord);
++    }
++
++    // ---- bản ghi chéo biên gọn: meta = kind (2 bit) | hướng (3 bit) | flags (12 bit) | recursionLeft (12 bit) ----
++    private static final int META_NEIGHBOR = 0;
++    private static final int META_SHAPE = 1;
++    private static final Direction[] DIRECTIONS = Direction.values();
++
++    private static boolean fitsShapeMeta(int flags, int recursionLeft) {
++        return flags >= 0 && flags < 4096 && recursionLeft >= 0 && recursionLeft < 4096;
++    }
++
++    private static int packShape(Direction dir, int flags, int recursionLeft) {
++        return META_SHAPE | (dir.ordinal() << 2) | (flags << 5) | (recursionLeft << 17);
++    }
++
++    /**
++     * Chạy một bản ghi chéo biên trên worker của region chủ chunk đích (đầu stage).
++     * Đọc lại BlockState nguồn lúc chạy, giống đường Handoff cũ.
++     */
++    public void runBorderRecord(long targetLong, long sourceLong, int meta) {
++        BlockPos target = BlockPos.of(targetLong);
++        BlockPos source = BlockPos.of(sourceLong);
++        gate.touchChunk(ChunkPos.asLong(target));
++        BlockState sourceState = level.getBlockState(source);
++        if ((meta & 3) == META_SHAPE) {
++            delegate().shapeUpdate(DIRECTIONS[(meta >>> 2) & 7], sourceState, target, source,
++                    (meta >>> 5) & 0xFFF, (meta >>> 17) & 0xFFF);
++        } else {
++            delegate().neighborChanged(target, sourceState.getBlock(), source);
++        }
+     }
+ 
+     private NeighborUpdater delegate() {
+@@ -105,6 +136,10 @@
+             return;
+         }
+         gate.engine().pendingNeighbor.incrementAndGet();
++        // Đường chính: bảng đệm gọn, tráo ở barrier, không đếm gợi ý gộp
++        if (gate.engine().enqueueBorder(target.asLong(), source.asLong(), META_NEIGHBOR)) {
++            return;
++        }
+         long targetChunk = ChunkPos.asLong(target);
+         long sourceChunk = ChunkPos.asLong(source);
+         gate.postWithHint(sourceChunk, targetChunk, new Handoff() {
+@@ -128,6 +163,10 @@
+             return;
+         }
+         gate.engine().pendingNeighbor.incrementAndGet();
++        if (fitsShapeMeta(flags, recursionLeft)
++                && gate.engine().enqueueBorder(target.asLong(), source.asLong(), packShape(dir, flags, recursionLeft))) {
++            return;
++        }
+         long targetChunk = ChunkPos.asLong(target);
+         long sourceChunk = ChunkPos.asLong(source);
+         gate.postWithHint(sourceChunk, targetChunk, new Handoff() {

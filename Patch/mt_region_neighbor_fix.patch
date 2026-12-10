@@ -1,0 +1,125 @@
+diff -ruN a3/java/Thanhhoa/mt_region/core/region/RegionDriver.java b3/java/Thanhhoa/mt_region/core/region/RegionDriver.java
+--- a3/java/Thanhhoa/mt_region/core/region/RegionDriver.java	2026-12-05 04:55:57.011492102 +0000
++++ b3/java/Thanhhoa/mt_region/core/region/RegionDriver.java	2026-12-05 04:55:57.051559223 +0000
+@@ -192,12 +192,23 @@
+         }
+     }
+ 
++    /** Đếm lỗi theo (loại exception + frame trên cùng) để chỉ in stack trace đầy đủ một lần cho mỗi kiểu lỗi. */
++    private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong> failureCounts =
++            new java.util.concurrent.ConcurrentHashMap<>();
++
+     private void runPhaseTask(Runnable t, Region r) {
+         try {
+             t.run();
+         } catch (Throwable ex) {
+             engine.metrics.taskFailed.increment();
+-            LOGGER.error("[MT_Region] tick task lỗi trong region {}", r.id, ex);
++            StackTraceElement[] st = ex.getStackTrace();
++            String key = ex.getClass().getName() + "@" + (st.length > 0 ? st[0] : "?");
++            long n = failureCounts.computeIfAbsent(key, k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
++            if (n == 1) {
++                LOGGER.error("[MT_Region] tick task lỗi (lần đầu của kiểu lỗi này, region {})", r.id, ex);
++            } else if (n % 1000 == 0) {
++                LOGGER.error("[MT_Region] tick task lỗi lặp lại {} lần: {}", n, key);
++            }
+         }
+     }
+ 
+diff -ruN a3/java/Thanhhoa/mt_region/neighbor/RegionNeighborUpdater.java b3/java/Thanhhoa/mt_region/neighbor/RegionNeighborUpdater.java
+--- a3/java/Thanhhoa/mt_region/neighbor/RegionNeighborUpdater.java	2026-12-05 04:55:57.012805026 +0000
++++ b3/java/Thanhhoa/mt_region/neighbor/RegionNeighborUpdater.java	2026-12-05 04:55:57.051422449 +0000
+@@ -3,13 +3,16 @@
+ import Thanhhoa.mt_region.core.gate.Handoff;
+ 
+ import Thanhhoa.mt_region.core.region.Region;
++import Thanhhoa.mt_region.core.region.RegionEngine;
+ import Thanhhoa.mt_region.core.gate.RegionGate;
+ import net.minecraft.core.BlockPos;
+ import net.minecraft.core.Direction;
+ import net.minecraft.world.level.ChunkPos;
++import net.minecraft.server.level.ServerLevel;
+ import net.minecraft.world.level.Level;
+ import net.minecraft.world.level.block.Block;
+ import net.minecraft.world.level.block.state.BlockState;
++import net.minecraft.world.level.redstone.CollectingNeighborUpdater;
+ import net.minecraft.world.level.redstone.NeighborUpdater;
+ import org.jetbrains.annotations.Nullable;
+ 
+@@ -25,6 +28,12 @@
+     private final Level level;
+     private final RegionGate gate;
+     private final NeighborUpdater fallback;
++    /**
++     * CollectingNeighborUpdater của vanilla giữ trạng thái chuỗi update (stack, addedThisLayer, count) nên KHÔNG thread-safe.
++     * Main dùng bản vanilla (fallback); mỗi worker một bản riêng, an toàn vì một worker chạy tuần tự từng task
++     * và chuỗi update lồng nhau luôn nằm trọn trong cùng một thread.
++     */
++    private final ThreadLocal<NeighborUpdater> workerUpdater = new ThreadLocal<>();
+ 
+     public RegionNeighborUpdater(Level level, RegionGate gate, NeighborUpdater fallback) {
+         this.level = level;
+@@ -32,12 +41,26 @@
+         this.fallback = fallback;
+     }
+ 
++    private NeighborUpdater delegate() {
++        if (!RegionEngine.isRegionWorker()) {
++            return fallback;
++        }
++        NeighborUpdater u = workerUpdater.get();
++        if (u == null) {
++            u = (level instanceof ServerLevel sl)
++                    ? new CollectingNeighborUpdater(level, sl.getServer().getMaxChainedNeighborUpdates())
++                    : fallback;
++            workerUpdater.set(u);
++        }
++        return u;
++    }
++
+     @Override
+     public void shapeUpdate(Direction direction, BlockState neighborState, BlockPos pos, BlockPos neighborPos, int flags, int recursionLeft) {
+         long targetChunk = ChunkPos.asLong(pos);
+         if (gate.owns(targetChunk)) {
+             gate.touchChunk(targetChunk);
+-            fallback.shapeUpdate(direction, neighborState, pos, neighborPos, flags, recursionLeft);
++            delegate().shapeUpdate(direction, neighborState, pos, neighborPos, flags, recursionLeft);
+             return;
+         }
+         routeShapeUpdate(pos.immutable(), neighborPos.immutable(), direction, flags, recursionLeft, 0);
+@@ -48,7 +71,7 @@
+         long targetChunk = ChunkPos.asLong(pos);
+         if (gate.owns(targetChunk)) {
+             gate.touchChunk(targetChunk);
+-            fallback.neighborChanged(pos, neighborBlock, neighborPos);
++            delegate().neighborChanged(pos, neighborBlock, neighborPos);
+             return;
+         }
+         routeNeighborChanged(pos.immutable(), neighborPos.immutable(), 0);
+@@ -59,7 +82,7 @@
+         long targetChunk = ChunkPos.asLong(pos);
+         if (gate.owns(targetChunk)) {
+             gate.touchChunk(targetChunk);
+-            fallback.neighborChanged(state, pos, neighborBlock, neighborPos, movedByPiston);
++            delegate().neighborChanged(state, pos, neighborBlock, neighborPos, movedByPiston);
+             return;
+         }
+         routeNeighborChanged(pos.immutable(), neighborPos.immutable(), 0);
+@@ -94,7 +117,7 @@
+             public void run(Region owner) {
+                 gate.engine().pendingNeighbor.decrementAndGet();
+                 BlockState sourceState = level.getBlockState(source);
+-                fallback.neighborChanged(target, sourceState.getBlock(), source);
++                delegate().neighborChanged(target, sourceState.getBlock(), source);
+             }
+         });
+     }
+@@ -117,7 +140,7 @@
+             public void run(Region owner) {
+                 gate.engine().pendingNeighbor.decrementAndGet();
+                 BlockState neighborState = level.getBlockState(source);
+-                fallback.shapeUpdate(dir, neighborState, target, source, flags, recursionLeft);
++                delegate().shapeUpdate(dir, neighborState, target, source, flags, recursionLeft);
+             }
+         });
+     }

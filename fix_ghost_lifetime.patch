@@ -1,0 +1,52 @@
+diff --git a/Thanhhoa/mt_region/core/region/RegionDriver.java b/Thanhhoa/mt_region/core/region/RegionDriver.java
+--- a/Thanhhoa/mt_region/core/region/RegionDriver.java
++++ b/Thanhhoa/mt_region/core/region/RegionDriver.java
+@@ -254,11 +254,26 @@
+             stageBuf.sort(BY_WORK_DESC);
+         }
+         scheduler().runParallelBatch(stageBuf, work);
++        clearGhosts(stageBuf);
+         stageBuf.clear();
+         LevelWriteBuffer.flush(engine);
+         engine.flushDirtyOut();
+     }
+ 
++    /**
++     * Ghost overlay là ảnh chụp trạng thái lúc BẮT ĐẦU một barrier, chỉ để worker khác đọc nhất quán trong LÚC barrier
++     * đang chạy. Sau barrier mọi ghi đã hoàn tất và hiển thị, nên phải xóa ngay. Giữ tới cuối tick (như trước) làm
++     * bản ghi chéo biên giao ở stage kế trong cùng tick đọc phải trạng thái cũ, và redstone chéo chunk bị mất tín hiệu.
++     */
++    private static void clearGhosts(List<Region> batch) {
++        if (!RegionEngine.MULTI_THREAD_ENABLED) {
++            return;
++        }
++        for (int i = 0; i < batch.size(); i++) {
++            batch.get(i).ghostOverlay.clear();
++        }
++    }
++
+     /** Chạy trên worker: toàn bộ phần việc của một region trong một stage. */
+     private void runRegionStage(Region r, int p0, int p1) {
+         Region pf = r.pendingForward.get();
+@@ -452,6 +467,7 @@
+                 activeBatchBuf.clear();
+                 if (!parallelBuf.isEmpty()) {
+                     scheduler().runParallelBatch(parallelBuf);
++                    clearGhosts(parallelBuf);
+                     parallelBuf.clear();
+                     LevelWriteBuffer.flush(engine);
+                 }
+diff --git a/Thanhhoa/mt_region/mixin/LevelWriteGuardMixin.java b/Thanhhoa/mt_region/mixin/LevelWriteGuardMixin.java
+--- a/Thanhhoa/mt_region/mixin/LevelWriteGuardMixin.java
++++ b/Thanhhoa/mt_region/mixin/LevelWriteGuardMixin.java
+@@ -87,7 +87,9 @@
+         }
+         long chunkKey = ChunkPos.asLong(pos);
+         if (gate.owns(chunkKey)) {
+-            if (RegionEngine.MULTI_THREAD_ENABLED && gate.engine().isLive()) {
++            // Chỉ worker mới cần ghost. Main ghi giữa hai barrier lúc không còn worker nào đọc song song, và ghost của
++            // Main sẽ che mất thay đổi đó khỏi worker ở barrier kế tiếp.
++            if (RegionEngine.MULTI_THREAD_ENABLED && gate.engine().isLive() && gate.engine().acting() != null) {
+                 Level selfLevel = (Level) (Object) this;
+                 if (!selfLevel.isOutsideBuildHeight(pos)) {
+                     // Đọc thẳng chunk (không đi qua hook getBlockState nên không cần cờ ThreadLocal) để giữ trạng thái cũ cho ghost

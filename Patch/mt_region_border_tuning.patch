@@ -1,0 +1,58 @@
+diff -ruN a11/java/Thanhhoa/mt_region/core/region/RegionEngine.java b11/java/Thanhhoa/mt_region/core/region/RegionEngine.java
+--- a11/java/Thanhhoa/mt_region/core/region/RegionEngine.java	2026-12-07 05:10:13.303655927 +0000
++++ b11/java/Thanhhoa/mt_region/core/region/RegionEngine.java	2026-12-07 05:10:13.324917929 +0000
+@@ -35,7 +35,13 @@
+ public final class RegionEngine {
+     private static final Logger LOGGER = LogUtils.getLogger();
+ 
+-    public static final int MAX_NEAR_CHUNKS = Integer.getInteger("mt_region.maxNearChunks", 512);
++    /**
++     * Trần số chunk của một region gộp NEAR. Vượt trần thì không gộp mà cross-link (giao tiếp qua bảng đệm / ChunkInbox).
++     * Mặc định 32 để region không phình thành một cụm lớn chạy trên một worker; chỉnh bằng -Dmt_region.maxNearChunks=N
++     * (512 là mặc định cũ). Lưu ý: truy vấn entity vắt qua biên hai region bị chặn trả rỗng, nên cụm entity (làng) lớn
++     * hơn trần sẽ có biên "mù" vĩnh viễn.
++     */
++    public static final int MAX_NEAR_CHUNKS = Integer.getInteger("mt_region.maxNearChunks", 32);
+     public static final int MAX_FAR_CHUNKS = Integer.getInteger("mt_region.maxFarChunks", 128);
+     /** Số tick chặn requestLink NEAR cho cặp chunk vừa bị nhả (chống thrash). */
+     public static final long THRASH_BLOCK_TICKS = 20L;
+@@ -440,6 +446,7 @@
+         if (borderOutPending.isEmpty() && borderInPending.isEmpty()) {
+             return;
+         }
++        final long exchangeStart = System.nanoTime();
+         if (!borderOutPending.isEmpty()) {
+             borderScratch.clear();
+             borderScratch.addAll(borderOutPending);
+@@ -458,6 +465,8 @@
+             borderScratch.clear();
+         }
+         settleBorderIn();
++        metrics.borderExchangeNanos.add(System.nanoTime() - exchangeStart);
++        metrics.borderExchanges.increment();
+     }
+ 
+     private void routeBorderRecord(long target, long source, int meta) {
+diff -ruN a11/java/Thanhhoa/mt_region/core/region/RegionMetrics.java b11/java/Thanhhoa/mt_region/core/region/RegionMetrics.java
+--- a11/java/Thanhhoa/mt_region/core/region/RegionMetrics.java	2026-12-07 05:10:13.303823649 +0000
++++ b11/java/Thanhhoa/mt_region/core/region/RegionMetrics.java	2026-12-07 05:10:13.325431403 +0000
+@@ -42,6 +42,9 @@
+     public final LongAdder borderDrained = new LongAdder();
+     /** Bản ghi bị bỏ vì chunk đích không còn đăng ký (đã unload). */
+     public final LongAdder borderDropped = new LongAdder();
++    /** Số lần Main tráo bảng đệm và tổng thời gian (ns): để biết phần tuần tự trên Main có thành nút thắt không. */
++    public final LongAdder borderExchanges = new LongAdder();
++    public final LongAdder borderExchangeNanos = new LongAdder();
+ 
+     // ---- đo barrier (Main chờ worker): để phân biệt "chờ vì việc nặng" / "mất cân bằng" / "tốn đồng bộ" ----
+     /** Số lần Main chờ một barrier. */
+@@ -108,6 +111,9 @@
+                 + " BORDER_QUEUED=" + borderQueued.sum()
+                 + " BORDER_DRAINED=" + borderDrained.sum()
+                 + " BORDER_DROPPED=" + borderDropped.sum()
++                + " BORDER_EXCHANGE=" + borderExchanges.sum() + "x avg="
++                + (borderExchanges.sum() == 0 ? 0 : borderExchangeNanos.sum() / borderExchanges.sum() / 1000) + "us total="
++                + borderExchangeNanos.sum() / 1_000_000 + "ms"
+                 + " | " + barrierSummary();
+     }
+ }

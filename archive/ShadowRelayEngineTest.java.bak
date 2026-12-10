@@ -1,0 +1,114 @@
+package Thanhhoa.mt_region.test;
+
+import Thanhhoa.mt_region.core.gate.Handoff;
+import Thanhhoa.mt_region.core.gate.RegionGate;
+import Thanhhoa.mt_region.core.link.EdgeLevel;
+import Thanhhoa.mt_region.core.region.Region;
+import Thanhhoa.mt_region.core.region.RegionDiagnostics;
+import Thanhhoa.mt_region.core.region.RegionDriver;
+import Thanhhoa.mt_region.core.region.RegionEngine;
+import Thanhhoa.mt_region.core.region.RegionSplit;
+import Thanhhoa.mt_region.core.region.ShadowRelayEngine;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.ChunkPos;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
+
+/**
+ * Kiểm chứng ShadowRelayEngine:
+ * - Task được giao cho worker thread (MT-ShadowWorker-*), khóa chống xung đột và sắp xếp lại.
+ * - Worker KHÔNG thực thi task; toàn bộ Handoff & dirty được đẩy về Main thread chạy thật.
+ */
+public final class ShadowRelayEngineTest {
+    public static void main(String[] args) {
+        Thread mainThread = Thread.currentThread();
+        ShadowRelayEngine.ENABLED = true;
+        RegionEngine.MULTI_THREAD_ENABLED = false;
+        try {
+            RegionEngine engine = new RegionEngine();
+            RegionSplit split = new RegionSplit(engine);
+            AtomicInteger dirtyOnMain = new AtomicInteger();
+            RegionDriver driver = new RegionDriver(engine, split, pos -> {
+                if (Thread.currentThread() != mainThread) {
+                    throw new AssertionError("dirtyRunner ran off main thread: " + Thread.currentThread().getName());
+                }
+                if (ShadowRelayEngine.isOnShadowWorker()) {
+                    throw new AssertionError("dirtyRunner ran inside shadow worker!");
+                }
+                dirtyOnMain.incrementAndGet();
+            });
+            RegionGate gate = new RegionGate(engine);
+
+            driver.tick(1L);
+
+            // Tạo 4 region rời nhau để worker pool chạy song song nhiều batch
+            long[] chunks = new long[]{
+                    ChunkPos.asLong(0, 0),
+                    ChunkPos.asLong(5, 0),
+                    ChunkPos.asLong(10, 0),
+                    ChunkPos.asLong(15, 0)
+            };
+            for (long ck : chunks) {
+                engine.registerChunk(ck);
+            }
+
+            List<Long> executedChunkOrder = new ArrayList<>();
+            AtomicInteger handoffsOnMain = new AtomicInteger();
+
+            // Gửi ngược thứ tự chunkKey để kiểm chứng worker đã sort trước khi đẩy về Main
+            for (int round = 0; round < 5; round++) {
+                for (int i = chunks.length - 1; i >= 0; i--) {
+                    long ck = chunks[i];
+                    gate.post(new Handoff() {
+                        @Override
+                        public long chunkKey() {
+                            return ck;
+                        }
+
+                        @Override
+                        public void run(Region owner) {
+                            if (Thread.currentThread() != mainThread) {
+                                throw new AssertionError("Handoff ran off main thread: " + Thread.currentThread().getName());
+                            }
+                            if (ShadowRelayEngine.isOnShadowWorker()) {
+                                throw new AssertionError("Handoff ran inside shadow worker!");
+                            }
+                            executedChunkOrder.add(ck);
+                            handoffsOnMain.incrementAndGet();
+                        }
+                    });
+                }
+                gate.markDirty(BlockPos.asLong((ChunkPos.getX(chunks[round % chunks.length]) << 4) + 1, 64, round + 1));
+            }
+
+            // Gửi thêm 1 cặp NEAR để kiểm tra gộp vẫn hoạt động bình thường
+            engine.requestLink(chunks[0], chunks[1], EdgeLevel.NEAR);
+
+            long t0 = System.nanoTime();
+            driver.tick(2L);
+            driver.tick(3L);
+            long elapsedUs = (System.nanoTime() - t0) / 1_000L;
+
+            if (handoffsOnMain.get() != 20) {
+                throw new AssertionError("Expected 20 handoffs on main, got " + handoffsOnMain.get());
+            }
+            if (dirtyOnMain.get() != 5) {
+                throw new AssertionError("Expected 5 dirty executions on main, got " + dirtyOnMain.get());
+            }
+            if (engine.chunkIndex.regionOf(chunks[0]) != engine.chunkIndex.regionOf(chunks[1])) {
+                throw new AssertionError("Expected chunks[0] and chunks[1] to merge");
+            }
+            List<String> violations = RegionDiagnostics.verify(engine);
+            if (!violations.isEmpty()) {
+                throw new AssertionError("Violations: " + violations);
+            }
+
+            System.out.println("[PASS] ShadowRelayEngineTest: 20 handoffs + 5 dirty relayed via workers -> executed 100% on Main in "
+                    + elapsedUs + " us (0 violations).");
+        } finally {
+            ShadowRelayEngine.ENABLED = false;
+        }
+    }
+}
