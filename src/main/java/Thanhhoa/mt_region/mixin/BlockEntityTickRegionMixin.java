@@ -4,6 +4,7 @@ import Thanhhoa.mt_region.api.MtRegionApi;
 import Thanhhoa.mt_region.core.gate.RegionGate;
 import Thanhhoa.mt_region.core.gate.RegionGateProvider;
 import Thanhhoa.mt_region.core.gate.TickRouter;
+import Thanhhoa.mt_region.core.region.MultiblockCore;
 import Thanhhoa.mt_region.core.region.Region;
 import Thanhhoa.mt_region.core.region.RegionDriver;
 import Thanhhoa.mt_region.core.region.RegionEngine;
@@ -13,6 +14,7 @@ import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
 import org.spongepowered.asm.mixin.Mixin;
+import org.spongepowered.asm.mixin.Unique;
 import org.spongepowered.asm.mixin.injection.At;
 import org.spongepowered.asm.mixin.injection.Inject;
 import org.spongepowered.asm.mixin.injection.Redirect;
@@ -23,6 +25,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(Level.class)
 public abstract class BlockEntityTickRegionMixin {
+
+    @Unique
+    private final MultiblockCore mt_region$multiblocks = new MultiblockCore();
 
     @Redirect(
         method = "tickBlockEntities",
@@ -42,6 +47,10 @@ public abstract class BlockEntityTickRegionMixin {
             return;
         }
         long chunkKey = ChunkPos.asLong(ticker.getPos());
+        if (MultiblockCore.hasAdapters()
+                && mt_region$multiblocks.offer(((Level) (Object) this).getBlockEntity(ticker.getPos()), ticker)) {
+            return;
+        }
         if (MtRegionApi.hasMainThreadBlockEntities()) {
             Level self = (Level) (Object) this;
             if (MtRegionApi.isMainThreadBlockEntity(self.getBlockEntity(ticker.getPos()))) {
@@ -76,6 +85,9 @@ public abstract class BlockEntityTickRegionMixin {
         RegionManager m = provider.mt_region$getManager();
         if (m != null && m.driver() != null) {
             m.driver().runStage(RegionDriver.STAGE_POST);
+        }
+        if (m != null) {
+            mt_region$multiblocks.run(m.driver(), provider.mt_region$getGate().engine());
         }
     }
 }

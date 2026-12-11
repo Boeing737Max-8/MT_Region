@@ -38,7 +38,8 @@
     "GameEventDispatcherSyncMixin",
     "RaidsSyncMixin",
     "ChunkMapTrackedEntitySyncMixin",
-    "LevelChunkBlockEntityMixin"
+    "LevelChunkBlockEntityMixin",
+    "MekanismNetworkMixin"
   ],
   "client": [
   ],

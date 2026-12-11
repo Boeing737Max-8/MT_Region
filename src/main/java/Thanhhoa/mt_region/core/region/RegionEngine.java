@@ -302,6 +302,9 @@ public final class RegionEngine {
         if (a == null) {
             return isMainThread();
         }
+        if (a.borrows(chunkKey)) {
+            return true;
+        }
         ChunkIndex.State s = e.state; // một lần đọc: (region, ready) luôn nhất quán
         return s.ready && s.region.resolve() == a && a.state == RegionState.ACTIVE;
     }
@@ -311,6 +314,9 @@ public final class RegionEngine {
      * Dùng trong vòng lặp qua nhiều chunk (ownsFootprint).
      */
     public boolean ownsAs(Region a, long chunkKey) {
+        if (a.borrows(chunkKey)) {
+            return true;
+        }
         ChunkIndex.ChunkEntry e = chunkIndex.getEntry(chunkKey);
         if (e == null) {
             return true;
@@ -326,6 +332,10 @@ public final class RegionEngine {
      */
     public BlockState readForeignGhost(long chunkKey, long packedBlockPos) {
         if (!live || !MULTI_THREAD_ENABLED) {
+            return null;
+        }
+        Region borrower = acting();
+        if (borrower != null && borrower.borrows(chunkKey)) {
             return null;
         }
         ChunkIndex.ChunkEntry e = chunkIndex.getEntry(chunkKey);
@@ -360,7 +370,7 @@ public final class RegionEngine {
         ChunkIndex.State ds = d.state;
         Region a = acting();
         if (a != null) {
-            return !(ds.ready && ds.region.resolve() == a);
+            return !(a.borrows(dstChunk) || ds.ready && ds.region.resolve() == a);
         }
         if (!isMainThread()) {
             return true;

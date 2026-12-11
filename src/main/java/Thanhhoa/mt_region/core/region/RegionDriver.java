@@ -275,6 +275,22 @@ public final class RegionDriver {
         }
     }
 
+    /** Barrier multiblock: dùng lại scheduler, bộ đệm ghi và chuyển dirty của stage thường. */
+    void runMultiblockBatch(List<Region> regions, Consumer<Region> work) {
+        engine.resetActing();
+        stageBuf.clear();
+        stageBuf.addAll(regions);
+        runStageBatch(r -> {
+            engine.setActing(r);
+            try {
+                work.accept(r);
+                runRegionWork(r);
+            } finally {
+                engine.resetActing();
+            }
+        });
+    }
+
     /** Chạy trên worker: toàn bộ phần việc của một region trong một stage. */
     private void runRegionStage(Region r, int p0, int p1) {
         Region pf = r.pendingForward.get();

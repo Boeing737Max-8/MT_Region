@@ -60,6 +60,14 @@ public final class Region {
     // Hàng đợi phẳng không cấp phát lambda cho entity / block entity / random tick
     public final ArrayList<Entity> entityTickQueue = new ArrayList<>();
     public final LongArrayList entityTickChunks = new LongArrayList();
+    /** Chunk đang mượn trong phase multiblock; null ngoài phase. */
+    volatile it.unimi.dsi.fastutil.longs.LongSet borrowed;
+
+    boolean borrows(long chunkKey) {
+        it.unimi.dsi.fastutil.longs.LongSet b = borrowed;
+        return b != null && b.contains(chunkKey);
+    }
+
     public final ArrayList<TickingBlockEntity> blockEntityTickQueue = new ArrayList<>();
     public final ArrayList<LevelChunk> randomTickQueue = new ArrayList<>();
     public int randomTickSpeed;

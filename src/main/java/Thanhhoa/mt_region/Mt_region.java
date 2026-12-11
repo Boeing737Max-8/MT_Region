@@ -26,6 +26,12 @@ public class Mt_region {
         MtRegionApi.keepBlockEntityPackageOnMain("mekanism.common.tile.prefab.TileEntityMultiblock");
         MtRegionApi.keepBlockEntityPackageOnMain("mekanism.common.tile.prefab.TileEntityStructuralMultiblock");
         MtRegionApi.keepBlockEntityPackageOnMain("mekanism.common.tile.transmitter.");
+        Thanhhoa.mt_region.api.DeclaredAdapter.of("mekanism")
+                .member("mekanism.common.tile.prefab.TileEntityMultiblock", "getStructure")
+                .onMain("mekanism.common.tile.prefab.TileEntityStructuralMultiblock")
+                .positions("getMultiblockData.locations")
+                .formedWhen("getMultiblockData.isFormed")
+                .register();
         LOGGER.info("[MT_Region] Common setup initialized");
     }
 
