@@ -473,157 +473,31 @@ public final class RegionEngine {
     /** Tắt bằng -Dmt_region.noBufferedBorder=true để quay về Handoff từng task (so sánh / gỡ lỗi). */
     public static final boolean BUFFERED_BORDER = !Boolean.getBoolean("mt_region.noBufferedBorder");
 
-    private volatile BorderRunner borderRunner;
-    /** Region có bản ghi trong borderOut / borderIn (chỉ Main đọc và xóa; worker chỉ thêm chính region mình vào out). */
-    private final Set<Region> borderOutPending = ConcurrentHashMap.newKeySet();
-    private final Set<Region> borderInPending = ConcurrentHashMap.newKeySet();
-    private final ArrayList<Region> borderScratch = new ArrayList<>();
+    private final BorderExchange borders = new BorderExchange(this);
 
     public void setBorderRunner(BorderRunner runner) {
-        this.borderRunner = runner;
+        borders.setRunner(runner);
     }
 
-    /**
-     * Worker xếp một bản ghi chéo biên vào bảng gửi đi của CHÍNH region mình đang chạy (một bên ghi, không khóa).
-     * Không tạo Handoff, không đếm gợi ý gộp, nên neighbor update chéo biên không còn là lý do để gộp region.
-     * Bản ghi tới tay region đích ở stage kế tiếp (exchangeBorders chạy trên Main giữa hai barrier).
-     * Trả false khi không dùng được (không phải worker, tắt tính năng, engine chưa chạy): caller dùng đường cũ.
-     */
+    /** Worker gửi một bản ghi chéo biên. false thì caller dùng đường cũ. */
     public boolean enqueueBorder(long target, long source, int meta) {
-        if (!BUFFERED_BORDER || !MULTI_THREAD_ENABLED || !live || borderRunner == null) {
-            return false;
-        }
-        Region a = acting();
-        if (a == null) {
-            return false;
-        }
-        BorderBuffer out = a.borderOut();
-        if (out.size() == 0) {
-            borderOutPending.add(a);
-        }
-        out.add(target, source, meta);
-        metrics.borderQueued.increment();
-        return true;
+        return borders.enqueue(target, source, meta);
     }
 
-    /**
-     * Main, giữa hai barrier: chuyển bản ghi từ bảng gửi đi sang bảng nhận của region chủ chunk đích HIỆN TẠI
-     * (định tuyến theo chunk, nên gộp/tách region không làm lạc tin), theo thứ tự id region nguồn để kết quả
-     * không phụ thuộc lịch chạy của worker. Sau đó rà bảng nhận xem chủ chunk có đổi (gộp/tách/đóng) không.
-     */
     public void exchangeBorders() {
-        if (borderOutPending.isEmpty() && borderInPending.isEmpty()) {
-            return;
-        }
-        final long exchangeStart = System.nanoTime();
-        if (!borderOutPending.isEmpty()) {
-            borderScratch.clear();
-            borderScratch.addAll(borderOutPending);
-            borderOutPending.clear();
-            borderScratch.sort(Comparator.comparingLong(r -> r.id));
-            for (int i = 0; i < borderScratch.size(); i++) {
-                BorderBuffer out = borderScratch.get(i).borderOutOrNull();
-                if (out == null) {
-                    continue;
-                }
-                for (int j = 0; j < out.size(); j++) {
-                    routeBorderRecord(out.target(j), out.source(j), out.meta(j));
-                }
-                out.clear();
-            }
-            borderScratch.clear();
-        }
-        settleBorderIn();
-        metrics.borderExchangeNanos.add(System.nanoTime() - exchangeStart);
-        metrics.borderExchanges.increment();
+        borders.exchange();
     }
 
-    private void routeBorderRecord(long target, long source, int meta) {
-        Region dest = chunkIndex.regionOf(ChunkPos.asLong(BlockPos.getX(target) >> 4, BlockPos.getZ(target) >> 4));
-        if (dest == null) {
-            metrics.borderDropped.increment();
-            pendingNeighbor.decrementAndGet();
-            return;
-        }
-        dest.borderIn().add(target, source, meta);
-        borderInPending.add(dest);
-    }
-
-    /** Bản ghi nằm ở bảng nhận của region đã đổi chủ (gộp/tách/đóng) thì chuyển sang chủ mới. */
-    private void settleBorderIn() {
-        if (borderInPending.isEmpty()) {
-            return;
-        }
-        borderScratch.clear();
-        borderScratch.addAll(borderInPending);
-        for (int i = 0; i < borderScratch.size(); i++) {
-            Region r = borderScratch.get(i);
-            BorderBuffer in = r.borderInOrNull();
-            if (in == null || in.size() == 0) {
-                borderInPending.remove(r);
-                continue;
-            }
-            int n = in.size();
-            int keep = 0;
-            for (int j = 0; j < n; j++) {
-                long t = in.target(j);
-                long s = in.source(j);
-                int m = in.meta(j);
-                Region owner = chunkIndex.regionOf(ChunkPos.asLong(BlockPos.getX(t) >> 4, BlockPos.getZ(t) >> 4));
-                if (owner == r && !r.closed) {
-                    in.set(keep++, t, s, m);
-                } else if (owner == null) {
-                    metrics.borderDropped.increment();
-                    pendingNeighbor.decrementAndGet();
-                } else {
-                    owner.borderIn().add(t, s, m);
-                    borderInPending.add(owner);
-                }
-            }
-            in.truncate(keep);
-            if (keep == 0) {
-                borderInPending.remove(r);
-            }
-        }
-        borderScratch.clear();
-    }
-
-    /** Lấy (và xóa khỏi tập chờ) các region đang có bản ghi trong bảng nhận. Chỉ gọi trên Main. */
     public void takeBorderRegions(List<Region> out) {
-        out.clear();
-        if (borderInPending.isEmpty()) {
-            return;
-        }
-        out.addAll(borderInPending);
-        borderInPending.clear();
+        borders.takeRegions(out);
     }
 
-    /** Giữ region trong tập chờ khi stage này chưa chạy được nó (đang chờ gộp...). */
     public void keepBorderPending(Region r) {
-        borderInPending.add(r);
+        borders.keepPending(r);
     }
 
-    /** Worker của region r rút hết bảng nhận ở đầu stage. Chỉ Main ghi vào bảng này, và không trong lúc barrier chạy. */
     public void drainBorderIn(Region r) {
-        BorderBuffer in = r.borderInOrNull();
-        if (in == null || in.size() == 0) {
-            return;
-        }
-        BorderRunner runner = borderRunner;
-        int n = in.size();
-        for (int i = 0; i < n; i++) {
-            pendingNeighbor.decrementAndGet();
-            try {
-                if (runner != null) {
-                    runner.run(in.target(i), in.source(i), in.meta(i));
-                }
-            } catch (Throwable t) {
-                metrics.taskFailed.increment();
-                LOGGER.error("[MT_Region] bản ghi chéo biên lỗi trong region {}", r.id, t);
-            }
-        }
-        in.clear();
-        metrics.borderDrained.add(n);
+        borders.drainIn(r);
     }
 
     // ---------------------------------------------------------------- send
@@ -1092,9 +966,7 @@ public final class RegionEngine {
         synchronized (dirtyOut) {
             dirtyOut.clear();
         }
-        borderOutPending.clear();
-        borderInPending.clear();
-        borderScratch.clear();
+        borders.clear();
         lastBatch = null;
     }
 

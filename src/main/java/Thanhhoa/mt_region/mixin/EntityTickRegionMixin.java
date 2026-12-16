@@ -1,5 +1,6 @@
 package Thanhhoa.mt_region.mixin;
 
+import Thanhhoa.mt_region.core.gate.ModAcl;
 import Thanhhoa.mt_region.core.gate.RegionGate;
 import Thanhhoa.mt_region.core.gate.RegionGateProvider;
 import Thanhhoa.mt_region.core.gate.TickRouter;
@@ -34,7 +35,7 @@ public abstract class EntityTickRegionMixin {
             }
         }
         RegionGate gate = provider.mt_region$getGate();
-        if (gate == null) {
+        if (gate == null || ModAcl.entityOnMain(entity)) {
             return;
         }
         long chunkKey = ChunkPos.asLong(entity.blockPosition());

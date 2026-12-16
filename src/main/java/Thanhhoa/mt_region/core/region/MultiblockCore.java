@@ -48,11 +48,6 @@ public final class MultiblockCore {
         return false;
     }
 
-    /** Nhận một việc không đến từ block entity (ví dụ mạng ống). */
-    void offerGroup(Object group, MultiblockAdapter adapter, TickingBlockEntity ticker) {
-        jobs.computeIfAbsent(group, g -> new Job(adapter, g)).tickers.add(ticker);
-    }
-
     /** Gọi sau khi barrier STAGE_POST đã xong. */
     public void run(RegionDriver driver, RegionEngine engine) {
         if (jobs.isEmpty()) {
