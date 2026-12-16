@@ -84,7 +84,6 @@ public final class RegionEngine {
         }
     }
 
-    private record Delayed(long due, Runnable task) {}
 
     private final AtomicLong nextRegionId = new AtomicLong(1L);
     public final ChunkIndex chunkIndex = new ChunkIndex();
@@ -114,7 +113,7 @@ public final class RegionEngine {
     private AbsorbBatchHandoff lastBatch;
 
     private final ConcurrentHashMap<PairKey, Long> released = new ConcurrentHashMap<>();
-    private final ArrayList<Delayed> deferred = new ArrayList<>();
+    private final DeferredQueue deferred = new DeferredQueue(this);
     private final Long2ObjectOpenHashMap<LongArrayList> dirtyOut = new Long2ObjectOpenHashMap<>();
 
     public RegionEngine() {
@@ -960,9 +959,7 @@ public final class RegionEngine {
         for (int i = 0; i < PHASE_COUNT; i++) {
             phasePending.get(i).clear();
         }
-        synchronized (deferred) {
-            deferred.clear();
-        }
+        deferred.clear();
         synchronized (dirtyOut) {
             dirtyOut.clear();
         }
@@ -1055,34 +1052,11 @@ public final class RegionEngine {
 
     /** Chạy lại sau n tick (explosion RETRY_LATER, AddEdge chờ gộp). Chạy ngoài region, ở đầu lượt driver. */
     public void defer(int ticks, Runnable task) {
-        synchronized (deferred) {
-            deferred.add(new Delayed(tick() + Math.max(1, ticks), task));
-        }
+        deferred.add(ticks, task);
     }
 
     public void runDeferred() {
-        List<Runnable> due = null;
-        long now = tick();
-        synchronized (deferred) {
-            for (int i = deferred.size() - 1; i >= 0; i--) {
-                if (deferred.get(i).due() <= now) {
-                    if (due == null) {
-                        due = new ArrayList<>();
-                    }
-                    due.add(0, deferred.remove(i).task());
-                }
-            }
-        }
-        if (due != null) {
-            for (Runnable r : due) {
-                try {
-                    r.run();
-                } catch (Throwable t) {
-                    metrics.taskFailed.increment();
-                    LOGGER.error("[MT_Region] deferred lỗi", t);
-                }
-            }
-        }
+        deferred.runDue();
     }
 
     // ---------------------------------------------------------------- handoffs
