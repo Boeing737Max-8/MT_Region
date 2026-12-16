@@ -1,0 +1,220 @@
+diff --git a/src/main/java/Thanhhoa/mt_region/Mt_region.java b/src/main/java/Thanhhoa/mt_region/Mt_region.java
+index 67987f3..d379adb 100644
+--- a/src/main/java/Thanhhoa/mt_region/Mt_region.java
++++ b/src/main/java/Thanhhoa/mt_region/Mt_region.java
+@@ -26,10 +26,12 @@ public class Mt_region {
+         MtRegionApi.keepBlockEntityPackageOnMain("mekanism.common.tile.prefab.TileEntityMultiblock");
+         MtRegionApi.keepBlockEntityPackageOnMain("mekanism.common.tile.prefab.TileEntityStructuralMultiblock");
+         MtRegionApi.keepBlockEntityPackageOnMain("mekanism.common.tile.transmitter.");
+-        if (net.neoforged.fml.ModList.get().isLoaded("mekanism")) {
+-            Thanhhoa.mt_region.core.region.MultiblockCore.register(
+-                    new Thanhhoa.mt_region.api.MekanismAdapter());
+-        }
++        Thanhhoa.mt_region.api.DeclaredAdapter.of("mekanism")
++                .member("mekanism.common.tile.prefab.TileEntityMultiblock", "getStructure")
++                .onMain("mekanism.common.tile.prefab.TileEntityStructuralMultiblock")
++                .positions("getMultiblockData.locations")
++                .formedWhen("getMultiblockData.isFormed")
++                .register();
+         LOGGER.info("[MT_Region] Common setup initialized");
+     }
+ 
+diff --git a/src/main/java/Thanhhoa/mt_region/api/DeclaredAdapter.java b/src/main/java/Thanhhoa/mt_region/api/DeclaredAdapter.java
+new file mode 100644
+index 0000000..f5577c1
+--- /dev/null
++++ b/src/main/java/Thanhhoa/mt_region/api/DeclaredAdapter.java
+@@ -0,0 +1,125 @@
++package Thanhhoa.mt_region.api;
++
++import Thanhhoa.mt_region.core.region.MultiblockCore;
++import com.mojang.logging.LogUtils;
++import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
++import it.unimi.dsi.fastutil.longs.LongSet;
++import net.minecraft.core.BlockPos;
++import net.minecraft.world.level.ChunkPos;
++import net.minecraft.world.level.block.entity.BlockEntity;
++import net.neoforged.fml.ModList;
++import org.slf4j.Logger;
++
++import java.util.HashMap;
++import java.util.HashSet;
++import java.util.Map;
++import java.util.Set;
++
++/**
++ * Khai báo multiblock của một mod bằng tên, không cần dependency lúc compile.
++ * Đường dẫn như "getMultiblockData.locations": mỗi đoạn là method không tham số hoặc field public.
++ */
++public final class DeclaredAdapter implements MultiblockAdapter {
++    private static final Logger LOGGER = LogUtils.getLogger();
++
++    private final String modId;
++    private final Map<String, String> members = new HashMap<>();
++    private final Set<String> alone = new HashSet<>();
++    private String positions;
++    private String formed;
++    private volatile boolean warned;
++
++    private DeclaredAdapter(String modId) {
++        this.modId = modId;
++    }
++
++    public static DeclaredAdapter of(String modId) {
++        return new DeclaredAdapter(modId);
++    }
++
++    /** BE thuộc lớp này (kể cả lớp con), lấy cụm qua groupPath. */
++    public DeclaredAdapter member(String className, String groupPath) {
++        members.put(className, groupPath);
++        return this;
++    }
++
++    /** BE thuộc lớp này tick riêng trên Main. */
++    public DeclaredAdapter onMain(String className) {
++        alone.add(className);
++        return this;
++    }
++
++    /** Từ cụm tới danh sách BlockPos. */
++    public DeclaredAdapter positions(String path) {
++        positions = path;
++        return this;
++    }
++
++    /** Từ cụm tới boolean "đã hình thành". */
++    public DeclaredAdapter formedWhen(String path) {
++        formed = path;
++        return this;
++    }
++
++    public void register() {
++        if (ModList.get().isLoaded(modId)) {
++            MultiblockCore.register(this);
++        }
++    }
++
++    @Override
++    public Object groupOf(BlockEntity be) {
++        for (Class<?> c = be.getClass(); c != null; c = c.getSuperclass()) {
++            if (alone.contains(c.getName())) {
++                return be;
++            }
++            String path = members.get(c.getName());
++            if (path != null) {
++                return read(be, path);
++            }
++        }
++        return null;
++    }
++
++    @Override
++    public LongSet footprint(Object group) {
++        LongSet chunks = new LongOpenHashSet();
++        if (read(group, positions) instanceof Iterable<?> list) {
++            for (Object pos : list) {
++                chunks.add(ChunkPos.asLong((BlockPos) pos));
++            }
++        }
++        return chunks;
++    }
++
++    @Override
++    public boolean unstable(Object group) {
++        // Thiếu khai báo hoặc đọc lỗi thì coi là chưa ổn định: về Main cho an toàn.
++        return group instanceof BlockEntity || positions == null || formed == null
++                || !Boolean.TRUE.equals(read(group, formed))
++                || !(read(group, positions) instanceof Iterable<?>);
++    }
++
++    private Object read(Object target, String path) {
++        try {
++            for (String name : path.split("\\.")) {
++                if (target == null) {
++                    return null;
++                }
++                Class<?> type = target.getClass();
++                try {
++                    target = type.getMethod(name).invoke(target);
++                } catch (NoSuchMethodException e) {
++                    target = type.getField(name).get(target);
++                }
++            }
++            return target;
++        } catch (ReflectiveOperationException e) {
++            if (!warned) {
++                warned = true;
++                LOGGER.error("[MT_Region] khai báo của {} sai ở '{}'", modId, path, e);
++            }
++            return null;
++        }
++    }
++}
+diff --git a/src/main/java/Thanhhoa/mt_region/api/MekanismAdapter.java b/src/main/java/Thanhhoa/mt_region/api/MekanismAdapter.java
+deleted file mode 100644
+index 65c3a7f..0000000
+--- a/src/main/java/Thanhhoa/mt_region/api/MekanismAdapter.java
++++ /dev/null
+@@ -1,62 +0,0 @@
+-package Thanhhoa.mt_region.api;
+-
+-import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+-import it.unimi.dsi.fastutil.longs.LongSet;
+-import net.minecraft.core.BlockPos;
+-import net.minecraft.world.level.ChunkPos;
+-import net.minecraft.world.level.block.entity.BlockEntity;
+-
+-/** Adapter cho Mekanism 10.7.19. Dùng reflection nên không cần dependency lúc compile. */
+-public final class MekanismAdapter implements MultiblockAdapter {
+-    private static final String PREFAB = "mekanism.common.tile.prefab.";
+-
+-    @Override
+-    public Object groupOf(BlockEntity be) {
+-        for (Class<?> c = be.getClass(); c != null; c = c.getSuperclass()) {
+-            if (c.getName().equals(PREFAB + "TileEntityMultiblock")) {
+-                return call(be, "getStructure");
+-            }
+-            if (c.getName().equals(PREFAB + "TileEntityStructuralMultiblock")) {
+-                return be; // block vỏ: mỗi cái một job
+-            }
+-        }
+-        return null;
+-    }
+-
+-    @Override
+-    public LongSet footprint(Object group) {
+-        LongSet chunks = new LongOpenHashSet();
+-        if (group instanceof BlockEntity be) {
+-            chunks.add(ChunkPos.asLong(be.getBlockPos()));
+-            return chunks;
+-        }
+-        Object data = call(group, "getMultiblockData");
+-        if (data != null) {
+-            try {
+-                for (Object pos : (Iterable<?>) data.getClass().getField("locations").get(data)) {
+-                    chunks.add(ChunkPos.asLong((BlockPos) pos));
+-                }
+-            } catch (ReflectiveOperationException e) {
+-                throw new IllegalStateException("Mekanism đổi API: locations", e);
+-            }
+-        }
+-        return chunks;
+-    }
+-
+-    @Override
+-    public boolean unstable(Object group) {
+-        if (group instanceof BlockEntity) {
+-            return true;
+-        }
+-        Object data = call(group, "getMultiblockData");
+-        return data == null || !Boolean.TRUE.equals(call(data, "isFormed"));
+-    }
+-
+-    private static Object call(Object target, String method) {
+-        try {
+-            return target.getClass().getMethod(method).invoke(target);
+-        } catch (ReflectiveOperationException e) {
+-            throw new IllegalStateException("Mekanism đổi API: " + method, e);
+-        }
+-    }
+-}

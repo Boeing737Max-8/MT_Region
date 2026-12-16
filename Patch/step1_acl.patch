@@ -1,0 +1,100 @@
+diff --git a/src/main/java/Thanhhoa/mt_region/core/gate/ModAcl.java b/src/main/java/Thanhhoa/mt_region/core/gate/ModAcl.java
+new file mode 100644
+index 0000000..88ab0bf
+--- /dev/null
++++ b/src/main/java/Thanhhoa/mt_region/core/gate/ModAcl.java
+@@ -0,0 +1,46 @@
++package Thanhhoa.mt_region.core.gate;
++
++import Thanhhoa.mt_region.api.MtRegionApi;
++import net.minecraft.core.registries.BuiltInRegistries;
++import net.minecraft.world.entity.Entity;
++import net.minecraft.world.level.Level;
++import net.minecraft.world.level.block.entity.TickingBlockEntity;
++
++import java.util.Set;
++import java.util.concurrent.ConcurrentHashMap;
++
++/**
++ * Anti-Corruption Layer: chỗ duy nhất quyết định code ngoài vanilla có được vào engine không.
++ * Mặc định: mod lạ tick trên Main. Muốn cho song song thì gọi allowParallel.
++ */
++public final class ModAcl {
++    private static final Set<String> PARALLEL = ConcurrentHashMap.newKeySet();
++
++    static {
++        PARALLEL.add("minecraft");
++    }
++
++    private ModAcl() {}
++
++    public static void allowParallel(String modId) {
++        PARALLEL.add(modId);
++    }
++
++    public static boolean blockEntityOnMain(Level level, TickingBlockEntity ticker) {
++        if (!allowed(ticker.getType())) {
++            return true;
++        }
++        // Luật riêng theo lớp (keepBlockEntityOnMain) vẫn có hiệu lực.
++        return MtRegionApi.hasMainThreadBlockEntities()
++                && MtRegionApi.isMainThreadBlockEntity(level.getBlockEntity(ticker.getPos()));
++    }
++
++    public static boolean entityOnMain(Entity entity) {
++        return !allowed(BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType()).toString());
++    }
++
++    private static boolean allowed(String id) {
++        int colon = id.indexOf(':');
++        return colon > 0 && PARALLEL.contains(id.substring(0, colon));
++    }
++}
+diff --git a/src/main/java/Thanhhoa/mt_region/mixin/BlockEntityTickRegionMixin.java b/src/main/java/Thanhhoa/mt_region/mixin/BlockEntityTickRegionMixin.java
+index 831340a..d1a1be9 100644
+--- a/src/main/java/Thanhhoa/mt_region/mixin/BlockEntityTickRegionMixin.java
++++ b/src/main/java/Thanhhoa/mt_region/mixin/BlockEntityTickRegionMixin.java
+@@ -1,6 +1,6 @@
+ package Thanhhoa.mt_region.mixin;
+ 
+-import Thanhhoa.mt_region.api.MtRegionApi;
++import Thanhhoa.mt_region.core.gate.ModAcl;
+ import Thanhhoa.mt_region.core.gate.RegionGate;
+ import Thanhhoa.mt_region.core.gate.RegionGateProvider;
+ import Thanhhoa.mt_region.core.gate.TickRouter;
+@@ -51,12 +51,9 @@ public abstract class BlockEntityTickRegionMixin {
+                 && mt_region$multiblocks.offer(((Level) (Object) this).getBlockEntity(ticker.getPos()), ticker)) {
+             return;
+         }
+-        if (MtRegionApi.hasMainThreadBlockEntities()) {
+-            Level self = (Level) (Object) this;
+-            if (MtRegionApi.isMainThreadBlockEntity(self.getBlockEntity(ticker.getPos()))) {
+-                ticker.tick();
+-                return;
+-            }
++        if (ModAcl.blockEntityOnMain((Level) (Object) this, ticker)) {
++            ticker.tick();
++            return;
+         }
+         switch (TickRouter.classify(gate, chunkKey)) {
+             case PASS, OWNED -> ticker.tick();
+diff --git a/src/main/java/Thanhhoa/mt_region/mixin/EntityTickRegionMixin.java b/src/main/java/Thanhhoa/mt_region/mixin/EntityTickRegionMixin.java
+index dc6a3ec..fd8cd3c 100644
+--- a/src/main/java/Thanhhoa/mt_region/mixin/EntityTickRegionMixin.java
++++ b/src/main/java/Thanhhoa/mt_region/mixin/EntityTickRegionMixin.java
+@@ -1,5 +1,6 @@
+ package Thanhhoa.mt_region.mixin;
+ 
++import Thanhhoa.mt_region.core.gate.ModAcl;
+ import Thanhhoa.mt_region.core.gate.RegionGate;
+ import Thanhhoa.mt_region.core.gate.RegionGateProvider;
+ import Thanhhoa.mt_region.core.gate.TickRouter;
+@@ -34,7 +35,7 @@ public abstract class EntityTickRegionMixin {
+             }
+         }
+         RegionGate gate = provider.mt_region$getGate();
+-        if (gate == null) {
++        if (gate == null || ModAcl.entityOnMain(entity)) {
+             return;
+         }
+         long chunkKey = ChunkPos.asLong(entity.blockPosition());

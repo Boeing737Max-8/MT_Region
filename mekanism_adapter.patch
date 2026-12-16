@@ -1,0 +1,83 @@
+diff --git a/src/main/java/Thanhhoa/mt_region/Mt_region.java b/src/main/java/Thanhhoa/mt_region/Mt_region.java
+index d6fb921..67987f3 100644
+--- a/src/main/java/Thanhhoa/mt_region/Mt_region.java
++++ b/src/main/java/Thanhhoa/mt_region/Mt_region.java
+@@ -26,6 +26,10 @@ public class Mt_region {
+         MtRegionApi.keepBlockEntityPackageOnMain("mekanism.common.tile.prefab.TileEntityMultiblock");
+         MtRegionApi.keepBlockEntityPackageOnMain("mekanism.common.tile.prefab.TileEntityStructuralMultiblock");
+         MtRegionApi.keepBlockEntityPackageOnMain("mekanism.common.tile.transmitter.");
++        if (net.neoforged.fml.ModList.get().isLoaded("mekanism")) {
++            Thanhhoa.mt_region.core.region.MultiblockCore.register(
++                    new Thanhhoa.mt_region.api.MekanismAdapter());
++        }
+         LOGGER.info("[MT_Region] Common setup initialized");
+     }
+ 
+diff --git a/src/main/java/Thanhhoa/mt_region/api/MekanismAdapter.java b/src/main/java/Thanhhoa/mt_region/api/MekanismAdapter.java
+new file mode 100644
+index 0000000..65c3a7f
+--- /dev/null
++++ b/src/main/java/Thanhhoa/mt_region/api/MekanismAdapter.java
+@@ -0,0 +1,62 @@
++package Thanhhoa.mt_region.api;
++
++import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
++import it.unimi.dsi.fastutil.longs.LongSet;
++import net.minecraft.core.BlockPos;
++import net.minecraft.world.level.ChunkPos;
++import net.minecraft.world.level.block.entity.BlockEntity;
++
++/** Adapter cho Mekanism 10.7.19. Dùng reflection nên không cần dependency lúc compile. */
++public final class MekanismAdapter implements MultiblockAdapter {
++    private static final String PREFAB = "mekanism.common.tile.prefab.";
++
++    @Override
++    public Object groupOf(BlockEntity be) {
++        for (Class<?> c = be.getClass(); c != null; c = c.getSuperclass()) {
++            if (c.getName().equals(PREFAB + "TileEntityMultiblock")) {
++                return call(be, "getStructure");
++            }
++            if (c.getName().equals(PREFAB + "TileEntityStructuralMultiblock")) {
++                return be; // block vỏ: mỗi cái một job
++            }
++        }
++        return null;
++    }
++
++    @Override
++    public LongSet footprint(Object group) {
++        LongSet chunks = new LongOpenHashSet();
++        if (group instanceof BlockEntity be) {
++            chunks.add(ChunkPos.asLong(be.getBlockPos()));
++            return chunks;
++        }
++        Object data = call(group, "getMultiblockData");
++        if (data != null) {
++            try {
++                for (Object pos : (Iterable<?>) data.getClass().getField("locations").get(data)) {
++                    chunks.add(ChunkPos.asLong((BlockPos) pos));
++                }
++            } catch (ReflectiveOperationException e) {
++                throw new IllegalStateException("Mekanism đổi API: locations", e);
++            }
++        }
++        return chunks;
++    }
++
++    @Override
++    public boolean unstable(Object group) {
++        if (group instanceof BlockEntity) {
++            return true;
++        }
++        Object data = call(group, "getMultiblockData");
++        return data == null || !Boolean.TRUE.equals(call(data, "isFormed"));
++    }
++
++    private static Object call(Object target, String method) {
++        try {
++            return target.getClass().getMethod(method).invoke(target);
++        } catch (ReflectiveOperationException e) {
++            throw new IllegalStateException("Mekanism đổi API: " + method, e);
++        }
++    }
++}

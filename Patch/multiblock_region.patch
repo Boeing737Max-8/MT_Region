@@ -1,0 +1,238 @@
+diff --git a/src/main/java/Thanhhoa/mt_region/core/region/MultiblockCore.java b/src/main/java/Thanhhoa/mt_region/core/region/MultiblockCore.java
+index f4a4a8a..ce16db3 100644
+--- a/src/main/java/Thanhhoa/mt_region/core/region/MultiblockCore.java
++++ b/src/main/java/Thanhhoa/mt_region/core/region/MultiblockCore.java
+@@ -2,6 +2,9 @@ package Thanhhoa.mt_region.core.region;
+ 
+ import Thanhhoa.mt_region.api.MultiblockAdapter;
+ import com.mojang.logging.LogUtils;
++import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
++import it.unimi.dsi.fastutil.longs.LongSet;
++import net.minecraft.world.level.ChunkPos;
+ import net.minecraft.world.level.block.entity.BlockEntity;
+ import net.minecraft.world.level.block.entity.TickingBlockEntity;
+ import org.slf4j.Logger;
+@@ -14,13 +17,13 @@ import java.util.concurrent.CopyOnWriteArrayList;
+ 
+ /**
+  * Lõi phase multiblock, mỗi level một instance. Gom ticker theo cụm rồi chạy sau barrier region.
+- * Bước 1: chạy tuần tự trên thread gọi (Main).
++ * Region neo mượn chunk trong footprint rồi chạy job trên RegionScheduler. Cụm chưa ổn định chạy trên Main.
+  */
+ public final class MultiblockCore {
+     private static final Logger LOGGER = LogUtils.getLogger();
+     private static final List<MultiblockAdapter> ADAPTERS = new CopyOnWriteArrayList<>();
+ 
+-    private final Map<Object, List<TickingBlockEntity>> jobs = new LinkedHashMap<>();
++    private final Map<Object, Job> jobs = new LinkedHashMap<>();
+ 
+     public static void register(MultiblockAdapter adapter) {
+         ADAPTERS.add(adapter);
+@@ -38,7 +41,7 @@ public final class MultiblockCore {
+         for (MultiblockAdapter adapter : ADAPTERS) {
+             Object group = adapter.groupOf(be);
+             if (group != null) {
+-                jobs.computeIfAbsent(group, g -> new ArrayList<>()).add(ticker);
++                jobs.computeIfAbsent(group, g -> new Job(adapter, g)).tickers.add(ticker);
+                 return true;
+             }
+         }
+@@ -46,19 +49,85 @@ public final class MultiblockCore {
+     }
+ 
+     /** Gọi sau khi barrier STAGE_POST đã xong. */
+-    public void run() {
+-        for (List<TickingBlockEntity> job : jobs.values()) {
+-            for (TickingBlockEntity ticker : job) {
+-                if (ticker.isRemoved()) {
+-                    continue;
++    public void run(RegionDriver driver, RegionEngine engine) {
++        if (jobs.isEmpty()) {
++            return;
++        }
++        List<Job> main = new ArrayList<>();
++        List<Job> merged = new ArrayList<>();
++        for (Map.Entry<Object, Job> entry : jobs.entrySet()) {
++            Job job = entry.getValue();
++            if (driver == null || !engine.isLive() || !RegionEngine.MULTI_THREAD_ENABLED
++                    || job.adapter.unstable(entry.getKey())) {
++                main.add(job);
++                continue;
++            }
++            // Nới 1 chunk để máy đụng được hàng xóm ngay ngoài vỏ.
++            for (long key : job.adapter.footprint(entry.getKey())) {
++                for (int dx = -1; dx <= 1; dx++) {
++                    for (int dz = -1; dz <= 1; dz++) {
++                        job.chunks.add(ChunkPos.asLong(ChunkPos.getX(key) + dx, ChunkPos.getZ(key) + dz));
++                    }
+                 }
+-                try {
+-                    ticker.tick();
+-                } catch (Throwable t) {
+-                    LOGGER.error("[MT_Region] multiblock tick lỗi tại {}", ticker.getPos(), t);
++            }
++            // Các job đè footprint nhau nhập làm một để chạy tuần tự.
++            for (int i = merged.size() - 1; i >= 0; i--) {
++                Job other = merged.get(i);
++                if (other.chunks.longStream().anyMatch(job.chunks::contains)) {
++                    job.chunks.addAll(other.chunks);
++                    job.tickers.addAll(other.tickers);
++                    merged.remove(i);
++                    i = merged.size(); // footprint vừa nở: quét lại
+                 }
+             }
++            merged.add(job);
++        }
++        Map<Region, List<Job>> byAnchor = new LinkedHashMap<>();
++        for (Job job : merged) {
++            Region anchor = engine.chunkIndex.regionOf(ChunkPos.asLong(job.tickers.get(0).getPos()));
++            if (anchor == null || anchor.closed || anchor.state != RegionState.ACTIVE
++                    || anchor.pendingForward.get() != null) {
++                main.add(job);
++            } else {
++                byAnchor.computeIfAbsent(anchor, r -> new ArrayList<>()).add(job);
++            }
++        }
++        if (!byAnchor.isEmpty()) {
++            driver.runMultiblockBatch(new ArrayList<>(byAnchor.keySet()), region -> {
++                for (Job job : byAnchor.get(region)) {
++                    region.borrowed = job.chunks;
++                    try {
++                        tick(job);
++                    } finally {
++                        region.borrowed = null;
++                    }
++                }
++            });
+         }
++        main.forEach(MultiblockCore::tick);
+         jobs.clear();
+     }
++
++    private static void tick(Job job) {
++        for (TickingBlockEntity ticker : job.tickers) {
++            if (ticker.isRemoved()) {
++                continue;
++            }
++            try {
++                ticker.tick();
++            } catch (Throwable t) {
++                LOGGER.error("[MT_Region] multiblock tick lỗi tại {}", ticker.getPos(), t);
++            }
++        }
++    }
++
++    private static final class Job {
++        final MultiblockAdapter adapter;
++        final List<TickingBlockEntity> tickers = new ArrayList<>();
++        final LongSet chunks = new LongOpenHashSet();
++
++        Job(MultiblockAdapter adapter, Object group) {
++            this.adapter = adapter;
++        }
++    }
+ }
+diff --git a/src/main/java/Thanhhoa/mt_region/core/region/Region.java b/src/main/java/Thanhhoa/mt_region/core/region/Region.java
+index 6f804e5..14ce598 100644
+--- a/src/main/java/Thanhhoa/mt_region/core/region/Region.java
++++ b/src/main/java/Thanhhoa/mt_region/core/region/Region.java
+@@ -60,6 +60,14 @@ public final class Region {
+     // Hàng đợi phẳng không cấp phát lambda cho entity / block entity / random tick
+     public final ArrayList<Entity> entityTickQueue = new ArrayList<>();
+     public final LongArrayList entityTickChunks = new LongArrayList();
++    /** Chunk đang mượn trong phase multiblock; null ngoài phase. */
++    volatile it.unimi.dsi.fastutil.longs.LongSet borrowed;
++
++    boolean borrows(long chunkKey) {
++        it.unimi.dsi.fastutil.longs.LongSet b = borrowed;
++        return b != null && b.contains(chunkKey);
++    }
++
+     public final ArrayList<TickingBlockEntity> blockEntityTickQueue = new ArrayList<>();
+     public final ArrayList<LevelChunk> randomTickQueue = new ArrayList<>();
+     public int randomTickSpeed;
+diff --git a/src/main/java/Thanhhoa/mt_region/core/region/RegionDriver.java b/src/main/java/Thanhhoa/mt_region/core/region/RegionDriver.java
+index 412b1bc..d5eca0a 100644
+--- a/src/main/java/Thanhhoa/mt_region/core/region/RegionDriver.java
++++ b/src/main/java/Thanhhoa/mt_region/core/region/RegionDriver.java
+@@ -275,6 +275,22 @@ public final class RegionDriver {
+         }
+     }
+ 
++    /** Barrier multiblock: dùng lại scheduler, bộ đệm ghi và chuyển dirty của stage thường. */
++    void runMultiblockBatch(List<Region> regions, Consumer<Region> work) {
++        engine.resetActing();
++        stageBuf.clear();
++        stageBuf.addAll(regions);
++        runStageBatch(r -> {
++            engine.setActing(r);
++            try {
++                work.accept(r);
++                runRegionWork(r);
++            } finally {
++                engine.resetActing();
++            }
++        });
++    }
++
+     /** Chạy trên worker: toàn bộ phần việc của một region trong một stage. */
+     private void runRegionStage(Region r, int p0, int p1) {
+         Region pf = r.pendingForward.get();
+diff --git a/src/main/java/Thanhhoa/mt_region/core/region/RegionEngine.java b/src/main/java/Thanhhoa/mt_region/core/region/RegionEngine.java
+index 6aec7f1..f9924a5 100644
+--- a/src/main/java/Thanhhoa/mt_region/core/region/RegionEngine.java
++++ b/src/main/java/Thanhhoa/mt_region/core/region/RegionEngine.java
+@@ -302,6 +302,9 @@ public final class RegionEngine {
+         if (a == null) {
+             return isMainThread();
+         }
++        if (a.borrows(chunkKey)) {
++            return true;
++        }
+         ChunkIndex.State s = e.state; // một lần đọc: (region, ready) luôn nhất quán
+         return s.ready && s.region.resolve() == a && a.state == RegionState.ACTIVE;
+     }
+@@ -311,6 +314,9 @@ public final class RegionEngine {
+      * Dùng trong vòng lặp qua nhiều chunk (ownsFootprint).
+      */
+     public boolean ownsAs(Region a, long chunkKey) {
++        if (a.borrows(chunkKey)) {
++            return true;
++        }
+         ChunkIndex.ChunkEntry e = chunkIndex.getEntry(chunkKey);
+         if (e == null) {
+             return true;
+@@ -328,6 +334,10 @@ public final class RegionEngine {
+         if (!live || !MULTI_THREAD_ENABLED) {
+             return null;
+         }
++        Region borrower = acting();
++        if (borrower != null && borrower.borrows(chunkKey)) {
++            return null;
++        }
+         ChunkIndex.ChunkEntry e = chunkIndex.getEntry(chunkKey);
+         if (e == null) {
+             return null; // chunk chưa đăng ký: owns() fail-open
+@@ -360,7 +370,7 @@ public final class RegionEngine {
+         ChunkIndex.State ds = d.state;
+         Region a = acting();
+         if (a != null) {
+-            return !(ds.ready && ds.region.resolve() == a);
++            return !(a.borrows(dstChunk) || ds.ready && ds.region.resolve() == a);
+         }
+         if (!isMainThread()) {
+             return true;
+diff --git a/src/main/java/Thanhhoa/mt_region/mixin/BlockEntityTickRegionMixin.java b/src/main/java/Thanhhoa/mt_region/mixin/BlockEntityTickRegionMixin.java
+index 6903397..1f8ae57 100644
+--- a/src/main/java/Thanhhoa/mt_region/mixin/BlockEntityTickRegionMixin.java
++++ b/src/main/java/Thanhhoa/mt_region/mixin/BlockEntityTickRegionMixin.java
+@@ -86,6 +86,8 @@ public abstract class BlockEntityTickRegionMixin {
+         if (m != null && m.driver() != null) {
+             m.driver().runStage(RegionDriver.STAGE_POST);
+         }
+-        mt_region$multiblocks.run();
++        if (m != null) {
++            mt_region$multiblocks.run(m.driver(), provider.mt_region$getGate().engine());
++        }
+     }
+ }

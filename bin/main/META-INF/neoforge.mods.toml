@@ -17,7 +17,7 @@ license = "Unlicense"
 # The modid of the mod
 modId = "mt_region" #mandatory
 # The version number of the mod
-version = "1.2.2+0ee8303" #mandatory
+version = "wip-multiblock+e078021" #mandatory
 # A display name for the mod
 displayName = "MT_Region" #mandatory
 # A URL to query for updates for this mod. See the JSON update specification https://docs.neoforge.net/docs/misc/updatechecker/

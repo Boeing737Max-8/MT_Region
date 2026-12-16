@@ -1,0 +1,151 @@
+diff --git a/src/main/java/Thanhhoa/mt_region/core/region/MultiblockCore.java b/src/main/java/Thanhhoa/mt_region/core/region/MultiblockCore.java
+index f4a4a8a..61c24d6 100644
+--- a/src/main/java/Thanhhoa/mt_region/core/region/MultiblockCore.java
++++ b/src/main/java/Thanhhoa/mt_region/core/region/MultiblockCore.java
+@@ -1,6 +1,9 @@
+ package Thanhhoa.mt_region.core.region;
+ 
+ import Thanhhoa.mt_region.api.MultiblockAdapter;
++import Thanhhoa.mt_region.mixin.ChunkCacheThreadAccessor;
++import Thanhhoa.mt_region.mixin.LevelThreadAccessor;
++import net.minecraft.server.level.ServerLevel;
+ import com.mojang.logging.LogUtils;
+ import net.minecraft.world.level.block.entity.BlockEntity;
+ import net.minecraft.world.level.block.entity.TickingBlockEntity;
+@@ -11,15 +14,25 @@ import java.util.LinkedHashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.concurrent.CopyOnWriteArrayList;
++import java.util.concurrent.ExecutionException;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.Future;
+ 
+ /**
+  * Lõi phase multiblock, mỗi level một instance. Gom ticker theo cụm rồi chạy sau barrier region.
+- * Bước 1: chạy tuần tự trên thread gọi (Main).
++ * Chạy tuần tự trên một worker riêng; Main đứng chờ và chuyển quyền "thread chính" cho worker.
+  */
+ public final class MultiblockCore {
+     private static final Logger LOGGER = LogUtils.getLogger();
+     private static final List<MultiblockAdapter> ADAPTERS = new CopyOnWriteArrayList<>();
+ 
++    private static final ExecutorService WORKER = Executors.newSingleThreadExecutor(r -> {
++        Thread t = new Thread(r, "MT-Multiblock-Worker");
++        t.setDaemon(true);
++        return t;
++    });
++
+     private final Map<Object, List<TickingBlockEntity>> jobs = new LinkedHashMap<>();
+ 
+     public static void register(MultiblockAdapter adapter) {
+@@ -46,7 +59,35 @@ public final class MultiblockCore {
+     }
+ 
+     /** Gọi sau khi barrier STAGE_POST đã xong. */
+-    public void run() {
++    public void run(ServerLevel level) {
++        if (jobs.isEmpty()) {
++            return;
++        }
++        LevelThreadAccessor levelThread = (LevelThreadAccessor) level;
++        ChunkCacheThreadAccessor cacheThread = (ChunkCacheThreadAccessor) level.getChunkSource();
++        Thread oldLevel = levelThread.mt_region$getThread();
++        Thread oldCache = cacheThread.mt_region$getThread();
++        Future<?> done = WORKER.submit(() -> {
++            Thread me = Thread.currentThread();
++            levelThread.mt_region$setThread(me);
++            cacheThread.mt_region$setThread(me);
++            try {
++                runJobs();
++            } finally {
++                levelThread.mt_region$setThread(oldLevel);
++                cacheThread.mt_region$setThread(oldCache);
++            }
++        });
++        try {
++            done.get();
++        } catch (InterruptedException e) {
++            Thread.currentThread().interrupt();
++        } catch (ExecutionException e) {
++            LOGGER.error("[MT_Region] phase multiblock lỗi", e.getCause());
++        }
++    }
++
++    private void runJobs() {
+         for (List<TickingBlockEntity> job : jobs.values()) {
+             for (TickingBlockEntity ticker : job) {
+                 if (ticker.isRemoved()) {
+diff --git a/src/main/java/Thanhhoa/mt_region/mixin/BlockEntityTickRegionMixin.java b/src/main/java/Thanhhoa/mt_region/mixin/BlockEntityTickRegionMixin.java
+index 6903397..aa9b043 100644
+--- a/src/main/java/Thanhhoa/mt_region/mixin/BlockEntityTickRegionMixin.java
++++ b/src/main/java/Thanhhoa/mt_region/mixin/BlockEntityTickRegionMixin.java
+@@ -86,6 +86,8 @@ public abstract class BlockEntityTickRegionMixin {
+         if (m != null && m.driver() != null) {
+             m.driver().runStage(RegionDriver.STAGE_POST);
+         }
+-        mt_region$multiblocks.run();
++        if ((Object) this instanceof ServerLevel serverLevel) {
++            mt_region$multiblocks.run(serverLevel);
++        }
+     }
+ }
+diff --git a/src/main/java/Thanhhoa/mt_region/mixin/ChunkCacheThreadAccessor.java b/src/main/java/Thanhhoa/mt_region/mixin/ChunkCacheThreadAccessor.java
+new file mode 100644
+index 0000000..ce0b7b2
+--- /dev/null
++++ b/src/main/java/Thanhhoa/mt_region/mixin/ChunkCacheThreadAccessor.java
+@@ -0,0 +1,16 @@
++package Thanhhoa.mt_region.mixin;
++
++import net.minecraft.server.level.ServerChunkCache;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Mutable;
++import org.spongepowered.asm.mixin.gen.Accessor;
++
++@Mixin(ServerChunkCache.class)
++public interface ChunkCacheThreadAccessor {
++    @Accessor("mainThread")
++    Thread mt_region$getThread();
++
++    @Mutable
++    @Accessor("mainThread")
++    void mt_region$setThread(Thread thread);
++}
+diff --git a/src/main/java/Thanhhoa/mt_region/mixin/LevelThreadAccessor.java b/src/main/java/Thanhhoa/mt_region/mixin/LevelThreadAccessor.java
+new file mode 100644
+index 0000000..8e742d6
+--- /dev/null
++++ b/src/main/java/Thanhhoa/mt_region/mixin/LevelThreadAccessor.java
+@@ -0,0 +1,16 @@
++package Thanhhoa.mt_region.mixin;
++
++import net.minecraft.world.level.Level;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Mutable;
++import org.spongepowered.asm.mixin.gen.Accessor;
++
++@Mixin(Level.class)
++public interface LevelThreadAccessor {
++    @Accessor("thread")
++    Thread mt_region$getThread();
++
++    @Mutable
++    @Accessor("thread")
++    void mt_region$setThread(Thread thread);
++}
+diff --git a/src/main/resources/mt_region.mixins.json b/src/main/resources/mt_region.mixins.json
+index d2430db..47c0743 100644
+--- a/src/main/resources/mt_region.mixins.json
++++ b/src/main/resources/mt_region.mixins.json
+@@ -38,7 +38,9 @@
+     "GameEventDispatcherSyncMixin",
+     "RaidsSyncMixin",
+     "ChunkMapTrackedEntitySyncMixin",
+-    "LevelChunkBlockEntityMixin"
++    "LevelChunkBlockEntityMixin",
++    "LevelThreadAccessor",
++    "ChunkCacheThreadAccessor"
+   ],
+   "client": [
+   ],

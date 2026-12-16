@@ -1,0 +1,140 @@
+diff --git a/src/main/java/Thanhhoa/mt_region/api/MultiblockAdapter.java b/src/main/java/Thanhhoa/mt_region/api/MultiblockAdapter.java
+new file mode 100644
+index 0000000..53e24ef
+--- /dev/null
++++ b/src/main/java/Thanhhoa/mt_region/api/MultiblockAdapter.java
+@@ -0,0 +1,16 @@
++package Thanhhoa.mt_region.api;
++
++import it.unimi.dsi.fastutil.longs.LongSet;
++import net.minecraft.world.level.block.entity.BlockEntity;
++
++/** Mỗi mod một adapter, đăng ký qua MultiblockCore.register. */
++public interface MultiblockAdapter {
++    /** BE này thuộc cụm nào? null nếu adapter không quản. */
++    Object groupOf(BlockEntity be);
++
++    /** Chunk mà cụm đang chạm. Dùng để xếp job song song ở bước 2. */
++    LongSet footprint(Object group);
++
++    /** true nếu cụm đang hình thành, chưa rõ footprint. */
++    boolean unstable(Object group);
++}
+diff --git a/src/main/java/Thanhhoa/mt_region/core/region/MultiblockCore.java b/src/main/java/Thanhhoa/mt_region/core/region/MultiblockCore.java
+new file mode 100644
+index 0000000..f4a4a8a
+--- /dev/null
++++ b/src/main/java/Thanhhoa/mt_region/core/region/MultiblockCore.java
+@@ -0,0 +1,64 @@
++package Thanhhoa.mt_region.core.region;
++
++import Thanhhoa.mt_region.api.MultiblockAdapter;
++import com.mojang.logging.LogUtils;
++import net.minecraft.world.level.block.entity.BlockEntity;
++import net.minecraft.world.level.block.entity.TickingBlockEntity;
++import org.slf4j.Logger;
++
++import java.util.ArrayList;
++import java.util.LinkedHashMap;
++import java.util.List;
++import java.util.Map;
++import java.util.concurrent.CopyOnWriteArrayList;
++
++/**
++ * Lõi phase multiblock, mỗi level một instance. Gom ticker theo cụm rồi chạy sau barrier region.
++ * Bước 1: chạy tuần tự trên thread gọi (Main).
++ */
++public final class MultiblockCore {
++    private static final Logger LOGGER = LogUtils.getLogger();
++    private static final List<MultiblockAdapter> ADAPTERS = new CopyOnWriteArrayList<>();
++
++    private final Map<Object, List<TickingBlockEntity>> jobs = new LinkedHashMap<>();
++
++    public static void register(MultiblockAdapter adapter) {
++        ADAPTERS.add(adapter);
++    }
++
++    public static boolean hasAdapters() {
++        return !ADAPTERS.isEmpty();
++    }
++
++    /** @return true nếu ticker đã được nhận vào phase multiblock. */
++    public boolean offer(BlockEntity be, TickingBlockEntity ticker) {
++        if (be == null) {
++            return false;
++        }
++        for (MultiblockAdapter adapter : ADAPTERS) {
++            Object group = adapter.groupOf(be);
++            if (group != null) {
++                jobs.computeIfAbsent(group, g -> new ArrayList<>()).add(ticker);
++                return true;
++            }
++        }
++        return false;
++    }
++
++    /** Gọi sau khi barrier STAGE_POST đã xong. */
++    public void run() {
++        for (List<TickingBlockEntity> job : jobs.values()) {
++            for (TickingBlockEntity ticker : job) {
++                if (ticker.isRemoved()) {
++                    continue;
++                }
++                try {
++                    ticker.tick();
++                } catch (Throwable t) {
++                    LOGGER.error("[MT_Region] multiblock tick lỗi tại {}", ticker.getPos(), t);
++                }
++            }
++        }
++        jobs.clear();
++    }
++}
+diff --git a/src/main/java/Thanhhoa/mt_region/mixin/BlockEntityTickRegionMixin.java b/src/main/java/Thanhhoa/mt_region/mixin/BlockEntityTickRegionMixin.java
+index d0d3ac2..6903397 100644
+--- a/src/main/java/Thanhhoa/mt_region/mixin/BlockEntityTickRegionMixin.java
++++ b/src/main/java/Thanhhoa/mt_region/mixin/BlockEntityTickRegionMixin.java
+@@ -4,6 +4,7 @@ import Thanhhoa.mt_region.api.MtRegionApi;
+ import Thanhhoa.mt_region.core.gate.RegionGate;
+ import Thanhhoa.mt_region.core.gate.RegionGateProvider;
+ import Thanhhoa.mt_region.core.gate.TickRouter;
++import Thanhhoa.mt_region.core.region.MultiblockCore;
+ import Thanhhoa.mt_region.core.region.Region;
+ import Thanhhoa.mt_region.core.region.RegionDriver;
+ import Thanhhoa.mt_region.core.region.RegionEngine;
+@@ -13,6 +14,7 @@ import net.minecraft.world.level.ChunkPos;
+ import net.minecraft.world.level.Level;
+ import net.minecraft.world.level.block.entity.TickingBlockEntity;
+ import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Unique;
+ import org.spongepowered.asm.mixin.injection.At;
+ import org.spongepowered.asm.mixin.injection.Inject;
+ import org.spongepowered.asm.mixin.injection.Redirect;
+@@ -24,6 +26,9 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
+ @Mixin(Level.class)
+ public abstract class BlockEntityTickRegionMixin {
+ 
++    @Unique
++    private final MultiblockCore mt_region$multiblocks = new MultiblockCore();
++
+     @Redirect(
+         method = "tickBlockEntities",
+         at = @At(
+@@ -42,6 +47,10 @@ public abstract class BlockEntityTickRegionMixin {
+             return;
+         }
+         long chunkKey = ChunkPos.asLong(ticker.getPos());
++        if (MultiblockCore.hasAdapters()
++                && mt_region$multiblocks.offer(((Level) (Object) this).getBlockEntity(ticker.getPos()), ticker)) {
++            return;
++        }
+         if (MtRegionApi.hasMainThreadBlockEntities()) {
+             Level self = (Level) (Object) this;
+             if (MtRegionApi.isMainThreadBlockEntity(self.getBlockEntity(ticker.getPos()))) {
+@@ -77,5 +86,6 @@ public abstract class BlockEntityTickRegionMixin {
+         if (m != null && m.driver() != null) {
+             m.driver().runStage(RegionDriver.STAGE_POST);
+         }
++        mt_region$multiblocks.run();
+     }
+ }

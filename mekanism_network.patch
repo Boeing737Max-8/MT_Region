@@ -1,0 +1,175 @@
+diff --git a/src/main/java/Thanhhoa/mt_region/core/region/MultiblockCore.java b/src/main/java/Thanhhoa/mt_region/core/region/MultiblockCore.java
+index ce16db3..e80dbc1 100644
+--- a/src/main/java/Thanhhoa/mt_region/core/region/MultiblockCore.java
++++ b/src/main/java/Thanhhoa/mt_region/core/region/MultiblockCore.java
+@@ -48,6 +48,11 @@ public final class MultiblockCore {
+         return false;
+     }
+ 
++    /** Nhận một việc không đến từ block entity (ví dụ mạng ống). */
++    void offerGroup(Object group, MultiblockAdapter adapter, TickingBlockEntity ticker) {
++        jobs.computeIfAbsent(group, g -> new Job(adapter, g)).tickers.add(ticker);
++    }
++
+     /** Gọi sau khi barrier STAGE_POST đã xong. */
+     public void run(RegionDriver driver, RegionEngine engine) {
+         if (jobs.isEmpty()) {
+diff --git a/src/main/java/Thanhhoa/mt_region/core/region/NetworkPhase.java b/src/main/java/Thanhhoa/mt_region/core/region/NetworkPhase.java
+new file mode 100644
+index 0000000..afbc2fd
+--- /dev/null
++++ b/src/main/java/Thanhhoa/mt_region/core/region/NetworkPhase.java
+@@ -0,0 +1,107 @@
++package Thanhhoa.mt_region.core.region;
++
++import Thanhhoa.mt_region.api.MultiblockAdapter;
++import Thanhhoa.mt_region.core.gate.RegionGateProvider;
++import Thanhhoa.mt_region.manager.RegionManager;
++import it.unimi.dsi.fastutil.longs.Long2ObjectMap;
++import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
++import it.unimi.dsi.fastutil.longs.LongSet;
++import net.minecraft.core.BlockPos;
++import net.minecraft.server.level.ServerLevel;
++import net.minecraft.world.level.ChunkPos;
++import net.minecraft.world.level.block.entity.BlockEntity;
++import net.minecraft.world.level.block.entity.TickingBlockEntity;
++
++import java.lang.reflect.Field;
++import java.util.LinkedHashMap;
++import java.util.Map;
++
++/** Đưa tick mạng ống Mekanism vào cùng cơ chế mượn chunk của multiblock. Chỉ Main gọi offer/run. */
++public final class NetworkPhase {
++    private static final Map<ServerLevel, MultiblockCore> PENDING = new LinkedHashMap<>();
++
++    private static final MultiblockAdapter ADAPTER = new MultiblockAdapter() {
++        @Override
++        public Object groupOf(BlockEntity be) {
++            return null;
++        }
++
++        @Override
++        public LongSet footprint(Object network) {
++            LongSet chunks = new LongOpenHashSet();
++            for (long pos : ((Long2ObjectMap<?>) field(network, "positionedTransmitters")).keySet()) {
++                chunks.add(ChunkPos.asLong(BlockPos.of(pos)));
++            }
++            return chunks;
++        }
++
++        @Override
++        public boolean unstable(Object network) {
++            return false;
++        }
++    };
++
++    private NetworkPhase() {}
++
++    public static void offer(Object network) {
++        Long2ObjectMap<?> pipes = (Long2ObjectMap<?>) field(network, "positionedTransmitters");
++        if (!(field(network, "world") instanceof ServerLevel level) || pipes.isEmpty()) {
++            update(network);
++            return;
++        }
++        BlockPos anchor = BlockPos.of(pipes.keySet().iterator().nextLong());
++        PENDING.computeIfAbsent(level, l -> new MultiblockCore()).offerGroup(network, ADAPTER, new TickingBlockEntity() {
++            @Override
++            public void tick() {
++                update(network);
++            }
++
++            @Override
++            public boolean isRemoved() {
++                return false;
++            }
++
++            @Override
++            public BlockPos getPos() {
++                return anchor;
++            }
++
++            @Override
++            public String getType() {
++                return "mt_region:network";
++            }
++        });
++    }
++
++    public static void run() {
++        PENDING.forEach((level, core) -> {
++            RegionGateProvider provider = (RegionGateProvider) level;
++            RegionManager m = provider.mt_region$getManager();
++            core.run(m == null ? null : m.driver(), provider.mt_region$getGate().engine());
++        });
++        PENDING.clear();
++    }
++
++    private static void update(Object network) {
++        try {
++            network.getClass().getMethod("onUpdate").invoke(network);
++        } catch (ReflectiveOperationException e) {
++            throw new IllegalStateException("Mạng ống tick lỗi", e);
++        }
++    }
++
++    private static Object field(Object target, String name) {
++        for (Class<?> c = target.getClass(); c != null; c = c.getSuperclass()) {
++            try {
++                Field f = c.getDeclaredField(name);
++                f.setAccessible(true);
++                return f.get(target);
++            } catch (NoSuchFieldException e) {
++                // tìm tiếp ở lớp cha
++            } catch (IllegalAccessException e) {
++                throw new IllegalStateException(e);
++            }
++        }
++        throw new IllegalStateException("Mekanism đổi API: " + name);
++    }
++}
+diff --git a/src/main/java/Thanhhoa/mt_region/mixin/MekanismNetworkMixin.java b/src/main/java/Thanhhoa/mt_region/mixin/MekanismNetworkMixin.java
+new file mode 100644
+index 0000000..66d988a
+--- /dev/null
++++ b/src/main/java/Thanhhoa/mt_region/mixin/MekanismNetworkMixin.java
+@@ -0,0 +1,26 @@
++package Thanhhoa.mt_region.mixin;
++
++import Thanhhoa.mt_region.core.region.NetworkPhase;
++import org.spongepowered.asm.mixin.Mixin;
++import org.spongepowered.asm.mixin.Pseudo;
++import org.spongepowered.asm.mixin.injection.At;
++import org.spongepowered.asm.mixin.injection.Coerce;
++import org.spongepowered.asm.mixin.injection.Inject;
++import org.spongepowered.asm.mixin.injection.Redirect;
++import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
++
++@Pseudo
++@Mixin(targets = "mekanism.common.lib.transmitter.TransmitterNetworkRegistry", remap = false)
++public abstract class MekanismNetworkMixin {
++
++    @Redirect(method = "onTick", remap = false,
++            at = @At(value = "INVOKE", target = "Lmekanism/common/lib/transmitter/DynamicNetwork;onUpdate()V", remap = false))
++    private static void mt_region$collect(@Coerce Object network) {
++        NetworkPhase.offer(network);
++    }
++
++    @Inject(method = "onTick", at = @At("TAIL"), remap = false)
++    private static void mt_region$runNetworks(CallbackInfo ci) {
++        NetworkPhase.run();
++    }
++}
+diff --git a/src/main/resources/mt_region.mixins.json b/src/main/resources/mt_region.mixins.json
+index d2430db..aa9e6fa 100644
+--- a/src/main/resources/mt_region.mixins.json
++++ b/src/main/resources/mt_region.mixins.json
+@@ -38,7 +38,8 @@
+     "GameEventDispatcherSyncMixin",
+     "RaidsSyncMixin",
+     "ChunkMapTrackedEntitySyncMixin",
+-    "LevelChunkBlockEntityMixin"
++    "LevelChunkBlockEntityMixin",
++    "MekanismNetworkMixin"
+   ],
+   "client": [
+   ],
