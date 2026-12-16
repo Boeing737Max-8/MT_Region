@@ -404,12 +404,7 @@ public final class RegionEngine {
     public static final int PHASE_BLOCK_ENTITY = 3;
     public static final int PHASE_COUNT = 4;
 
-    /** Region có việc trong hàng đợi của từng pha (chỉ Main thêm/xóa, worker không chạm). */
-    private final List<Set<Region>> phasePending = List.of(
-            ConcurrentHashMap.<Region>newKeySet(),
-            ConcurrentHashMap.<Region>newKeySet(),
-            ConcurrentHashMap.<Region>newKeySet(),
-            ConcurrentHashMap.<Region>newKeySet());
+    private final PhaseQueue phases = new PhaseQueue(PHASE_COUNT);
 
     /**
      * Lấy region hợp lệ để Main xếp việc tick vào hàng đợi của nó (không Handoff, không qua inbox, không sort).
@@ -436,29 +431,12 @@ public final class RegionEngine {
     }
 
     public void markPhasePending(int phase, Region r) {
-        // Chỉ Main gọi (qua claim) và chỉ Main lấy (takePhase): bit trong Region là đủ, khỏi băm vào tập concurrent
-        // cho từng entity / block entity / chunk mỗi tick.
-        int bit = 1 << phase;
-        if ((r.phaseMask & bit) != 0) {
-            return;
-        }
-        r.phaseMask |= bit;
-        phasePending.get(phase).add(r);
+        phases.mark(phase, r);
     }
 
     /** Lấy (và xóa khỏi tập chờ) các region có việc trong pha, ghi vào danh sách tái sử dụng. Chỉ gọi trên Main, ở barrier. */
     public void takePhase(int phase, List<Region> out) {
-        out.clear();
-        Set<Region> set = phasePending.get(phase);
-        if (set.isEmpty()) {
-            return;
-        }
-        out.addAll(set);
-        set.clear();
-        int clear = ~(1 << phase);
-        for (int i = 0; i < out.size(); i++) {
-            out.get(i).phaseMask &= clear;
-        }
+        phases.take(phase, out);
     }
 
     // ---------------------------------------------------------------- bảng đệm chéo biên (tráo ở barrier)
@@ -956,9 +934,7 @@ public final class RegionEngine {
         chunkIndex.clear();
         active.clear();
         watch.clear();
-        for (int i = 0; i < PHASE_COUNT; i++) {
-            phasePending.get(i).clear();
-        }
+        phases.clear();
         deferred.clear();
         dirtyOut.clear();
         borders.clear();
