@@ -114,7 +114,7 @@ public final class RegionEngine {
 
     private final ConcurrentHashMap<PairKey, Long> released = new ConcurrentHashMap<>();
     private final DeferredQueue deferred = new DeferredQueue(this);
-    private final Long2ObjectOpenHashMap<LongArrayList> dirtyOut = new Long2ObjectOpenHashMap<>();
+    private final DirtyOutbox dirtyOut = new DirtyOutbox();
 
     public RegionEngine() {
     }
@@ -960,9 +960,7 @@ public final class RegionEngine {
             phasePending.get(i).clear();
         }
         deferred.clear();
-        synchronized (dirtyOut) {
-            dirtyOut.clear();
-        }
+        dirtyOut.clear();
         borders.clear();
         lastBatch = null;
     }
@@ -1020,31 +1018,17 @@ public final class RegionEngine {
             active.add(r);
             return;
         }
-        synchronized (dirtyOut) {
-            LongArrayList list = dirtyOut.get(ck);
-            if (list == null) {
-                list = new LongArrayList();
-                dirtyOut.put(ck, list);
-            }
-            list.add(pos);
-        }
+        dirtyOut.add(ck, pos);
     }
 
     /** Gửi các DIRTY không thuộc region đang chạy thành DirtyBatch (một message mỗi chunk). */
     public void flushDirtyOut() {
-        List<DirtyBatchHandoff> out = null;
-        synchronized (dirtyOut) {
-            if (dirtyOut.isEmpty()) {
-                return;
-            }
-            out = new ArrayList<>(dirtyOut.size());
-            for (Long2ObjectMap.Entry<LongArrayList> en : dirtyOut.long2ObjectEntrySet()) {
-                out.add(new DirtyBatchHandoff(en.getLongKey(), en.getValue().toLongArray()));
-            }
-            dirtyOut.clear();
+        List<DirtyOutbox.Batch> out = dirtyOut.drain();
+        if (out == null) {
+            return;
         }
-        for (DirtyBatchHandoff b : out) {
-            send(b);
+        for (DirtyOutbox.Batch b : out) {
+            send(new DirtyBatchHandoff(b.chunk(), b.positions()));
         }
     }
 
