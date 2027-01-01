@@ -96,6 +96,13 @@ public final class Region {
     public final ArrayList<Block> bufferedBlockEventBlocks = new ArrayList<>();
     public final it.unimi.dsi.fastutil.ints.IntArrayList bufferedBlockEventIds = new it.unimi.dsi.fastutil.ints.IntArrayList();
     public final it.unimi.dsi.fastutil.ints.IntArrayList bufferedBlockEventParams = new it.unimi.dsi.fastutil.ints.IntArrayList();
+    /** Buffer phẳng + dedup O(1) theo BlockPos cho ServerLevel.sendBlockUpdated trong cùng 1 barrier. */
+    public final ArrayList<ServerLevel> bufferedUpdateLevels = new ArrayList<>();
+    public final ArrayList<BlockPos> bufferedUpdatePos = new ArrayList<>();
+    public final ArrayList<BlockState> bufferedUpdateOld = new ArrayList<>();
+    public final ArrayList<BlockState> bufferedUpdateNew = new ArrayList<>();
+    public final it.unimi.dsi.fastutil.ints.IntArrayList bufferedUpdateFlags = new it.unimi.dsi.fastutil.ints.IntArrayList();
+    public it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap bufferedUpdateIndex;
 
     // ---- hàng đợi tick theo pha: Main xếp vào (chỉ khi barrier chưa chạy), worker
     // của region tự chạy rồi xóa ----
@@ -205,20 +212,25 @@ public final class Region {
     }
 
     /**
-     * Ước lượng khối lượng việc (kết hợp hàng đợi tick hiện tại + lịch sử EMA) để
-     * chia task đều hơn.
+     * Ước lượng khối lượng việc ưu tiên lịch sử EMA thực tế (đơn vị ~1 µs) để worker bốc đúng region nặng thật
+     * trước, giảm đuôi barrier. Chỉ dùng {@code queueWeight} làm gợi ý khởi động khi region chưa có mẫu EMA;
+     * tránh gọi {@code inbox.size()} (O(N) trên {@code ConcurrentLinkedQueue}).
      */
     int pendingWeight() {
+        long ema = emaWorkNanos;
+        if (ema > 0L) {
+            int emaUs = (int) Math.min(10_000_000L, ema >>> 10);
+            int boost = inbox.isEmpty() ? 0 : 16;
+            return emaUs + boost;
+        }
         BorderBuffer in = borderInOrNull();
-        int queueWeight = (entityTickQueue.size() << 3)
+        return (entityTickQueue.size() << 3)
                 + (blockEntityTickQueue.size() << 2)
                 + scheduledWork.size()
                 + randomTickQueue.size()
                 + (in == null ? 0 : in.size())
-                + inbox.size()
+                + (inbox.isEmpty() ? 0 : 16)
                 + dirty.size();
-        int historyWeight = (int) Math.min(1_000_000L, emaWorkNanos >>> 14);
-        return queueWeight + historyWeight;
     }
 
     /**

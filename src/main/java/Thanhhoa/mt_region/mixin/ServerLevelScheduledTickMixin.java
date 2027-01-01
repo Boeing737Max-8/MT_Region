@@ -45,6 +45,14 @@ public abstract class ServerLevelScheduledTickMixin {
      */
     @Inject(method = "tickChunk", at = @At("HEAD"), cancellable = true)
     private void mt_region$dispatchTickChunk(LevelChunk chunk, int randomTickSpeed, CallbackInfo ci) {
+        ServerLevel self = (ServerLevel) (Object) this;
+        // Lọc nhanh chunk rỗng / không có section randomTick khi trời quang: khỏi gọi claim() hay đẩy vào stageBuf.
+        if (!self.isRaining() && !self.isThundering()) {
+            if (randomTickSpeed <= 0 || !mt_region$hasRandomTickingSection(chunk)) {
+                ci.cancel();
+                return;
+            }
+        }
         RegionGate gate = mt_region$gate();
         if (gate == null) {
             return;
@@ -59,6 +67,18 @@ public abstract class ServerLevelScheduledTickMixin {
             target.randomTickQueue.add(chunk);
             ci.cancel();
         }
+    }
+
+    @Unique
+    private static boolean mt_region$hasRandomTickingSection(LevelChunk chunk) {
+        var sections = chunk.getSections();
+        for (int i = 0; i < sections.length; i++) {
+            var s = sections[i];
+            if (s != null && s.isRandomlyTicking()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     @Inject(method = "tickBlock", at = @At("HEAD"), cancellable = true)

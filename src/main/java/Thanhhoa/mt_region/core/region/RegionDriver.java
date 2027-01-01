@@ -11,26 +11,37 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
 
 /**
  * Điều phối region mỗi tick của level (sau vanilla tick).
  *
- * <p>Main chỉ làm việc cấu trúc (activate/gộp, flushDirtyOut, endOfTick/tách). Phần thân task của region
- * (drainInbox, drainDirty) LUÔN chạy trên worker của {@link RegionScheduler}, kể cả khi batch chỉ có 1 region.
- * Không còn đường nào đẩy việc ngược về Main. Chỉ khi tắt multi-thread (-Dmt_region.singleThread=true)
+ * <p>
+ * Main chỉ làm việc cấu trúc (activate/gộp, flushDirtyOut, endOfTick/tách).
+ * Phần thân task của region
+ * (drainInbox, drainDirty) LUÔN chạy trên worker của {@link RegionScheduler},
+ * kể cả khi batch chỉ có 1 region.
+ * Không còn đường nào đẩy việc ngược về Main. Chỉ khi tắt multi-thread
+ * (-Dmt_region.singleThread=true)
  * thì mới chạy tuần tự trên Main để debug.
  *
- * <p>Một lượt: nhiều pass (loser id lớn trước winner id nhỏ, để batch vừa nộp được áp ngay trong tick);
- * mỗi region: activate (nếu có pendingForward), drainInbox, drainDirty. Cuối tick: endOfTick (nhả cạnh, tách).
+ * <p>
+ * Một lượt: nhiều pass (loser id lớn trước winner id nhỏ, để batch vừa nộp được
+ * áp ngay trong tick);
+ * mỗi region: activate (nếu có pendingForward), drainInbox, drainDirty. Cuối
+ * tick: endOfTick (nhả cạnh, tách).
  */
 public final class RegionDriver {
     private static final Logger LOGGER = LogUtils.getLogger();
     public static final int MAX_PASSES = 16;
     /** Stage 1 của tick: scheduled + random + inbox, chạy trước runBlockEvents. */
     public static final int STAGE_PRE = 0;
-    /** Stage 2 của tick: inbox + entity + block entity + inbox, chạy khi tickBlockEntities kết thúc. */
+    /**
+     * Stage 2 của tick: inbox + entity + block entity + inbox, chạy khi
+     * tickBlockEntities kết thúc.
+     */
     public static final int STAGE_POST = 1;
     public static final int DRAIN_BUDGET = 50_000;
     public static final int DIRTY_BUDGET = 2048;
@@ -50,6 +61,12 @@ public final class RegionDriver {
     private final ArrayList<Region> parallelBuf = new ArrayList<>();
     private final ArrayList<Region> activeBatchBuf = new ArrayList<>();
     private final ArrayList<Region> dueBuf = new ArrayList<>();
+    /** Timing Wheel 64 ô cho endOfTick: mỗi tick Main chỉ rút 1 ô O(1) thay vì quét toàn bộ watch. */
+    @SuppressWarnings("unchecked")
+    private final ArrayList<Region>[] watchWheel = new ArrayList[WHEEL_SIZE];
+    private final AtomicBoolean statsVtRunning = new AtomicBoolean();
+    private final AtomicBoolean f3VtRunning = new AtomicBoolean();
+    private final AtomicBoolean verifyVtRunning = new AtomicBoolean();
     private final ArrayList<Region> stageBuf = new ArrayList<>();
     private final ArrayList<Region> stageTmp = new ArrayList<>();
     private final ArrayList<Region> shardedScheduledBuf = new ArrayList<>();
@@ -65,7 +82,8 @@ public final class RegionDriver {
     public long passLimitHits;
     public int lastPasses;
 
-    // Cửa sổ trượt 10 tick cho F3 Debug Overlay (chỉ cập nhật khi F3 đang mở, chi phí ~0 khi đóng).
+    // Cửa sổ trượt 10 tick cho F3 Debug Overlay (chỉ cập nhật khi F3 đang mở, chi
+    // phí ~0 khi đóng).
     private static final int F3_WINDOW_TICKS = 10;
     private volatile long lastF3ReadNanos;
     private volatile String[] f3Lines = new String[0];
@@ -83,6 +101,9 @@ public final class RegionDriver {
         this.engine = engine;
         this.split = split;
         this.dirtyRunner = dirtyRunner;
+        for (int i = 0; i < WHEEL_SIZE; i++) {
+            this.watchWheel[i] = new ArrayList<>();
+        }
     }
 
     public RegionEngine engine() {
@@ -93,7 +114,8 @@ public final class RegionDriver {
         if (!engine.isLive()) {
             engine.bindMainThread(Thread.currentThread());
             engine.markLive();
-            LOGGER.info("[MT_Region] driver bắt đầu chạy trên thread {} (gameTime {})", Thread.currentThread().getName(), gameTime);
+            LOGGER.info("[MT_Region] driver bắt đầu chạy trên thread {} (gameTime {})",
+                    Thread.currentThread().getName(), gameTime);
         }
         engine.resetActing();
         engine.setTick(gameTime);
@@ -108,47 +130,95 @@ public final class RegionDriver {
             passLimitHits++;
         }
 
-        // endOfTick: chỉ region đang theo dõi và đã đến hạn wakeAt (hoặc có splitCheck).
+        // endOfTick qua Timing Wheel 64 ô: chỉ rút các region mới từ engine.watch rồi xử lý đúng 1 ô O(1).
         if (!engine.watch.isEmpty()) {
+            Iterator<Region> wit = engine.watch.iterator();
+            while (wit.hasNext()) {
+                Region r = wit.next();
+                wit.remove();
+                if (r.closed || r.state != RegionState.ACTIVE || (!r.splitCheck && r.edges.size() == 0)) {
+                    continue;
+                }
+                long targetTick = r.splitCheck ? (gameTime + 1L) : Math.max(gameTime, r.wakeAt);
+                watchWheel[(int) (targetTick & WHEEL_MASK)].add(r);
+            }
+        }
+        ArrayList<Region> bucket = watchWheel[(int) (gameTime & WHEEL_MASK)];
+        if (!bucket.isEmpty()) {
             List<Region> due = dueBuf;
             due.clear();
-            for (Region r : engine.watch) {
-                if (r.splitCheck || r.wakeAt <= gameTime) {
-                    due.add(r);
+            due.addAll(bucket);
+            bucket.clear();
+            due.sort(BY_ID_DESC);
+            for (int i = 0, n = due.size(); i < n; i++) {
+                Region r = due.get(i);
+                if (r.closed || r.state != RegionState.ACTIVE || (!r.splitCheck && r.edges.size() == 0)) {
+                    continue;
+                }
+                if (!r.splitCheck && r.wakeAt > gameTime) {
+                    watchWheel[(int) (r.wakeAt & WHEEL_MASK)].add(r);
+                    continue;
+                }
+                engine.setActing(r);
+                try {
+                    split.endOfTick(r, gameTime);
+                    r.wakeAt = gameTime + END_OF_TICK_INTERVAL;
+                } catch (Throwable t) {
+                    engine.metrics.taskFailed.increment();
+                    t.printStackTrace();
+                } finally {
+                    engine.resetActing();
+                }
+                if (!r.closed && r.state == RegionState.ACTIVE && (r.splitCheck || r.edges.size() > 0)) {
+                    long nextTick = r.splitCheck ? (gameTime + 1L) : r.wakeAt;
+                    watchWheel[(int) (nextTick & WHEEL_MASK)].add(r);
                 }
             }
-            if (!due.isEmpty()) {
-                due.sort(BY_ID_DESC);
-                for (Region r : due) {
-                    engine.setActing(r);
-                    try {
-                        split.endOfTick(r, gameTime);
-                        r.wakeAt = gameTime + END_OF_TICK_INTERVAL;
-                    } catch (Throwable t) {
-                        engine.metrics.taskFailed.increment();
-                        t.printStackTrace();
-                    } finally {
-                        engine.resetActing();
-                    }
-                }
-                engine.flushDirtyOut();
-            }
+            due.clear();
+            engine.flushDirtyOut();
         }
         if (engine.active.isEmpty() && !engine.hasBorderPending()) {
-            engine.pendingNeighbor.set(0); // không còn inbox hay bản ghi biên nào chờ: tự chữa bộ đếm lệch do task bị bỏ
+            engine.pendingNeighbor.set(0); // không còn inbox hay bản ghi biên nào chờ: tự chữa bộ đếm lệch do task bị
+                                           // bỏ
         }
-        if (ticks % 1200 == 0) {
-            LOGGER.info("[MT_Region] {}", stats());
+        // Đẩy 3 việc vặt (stats, F3, diagnostics verify) sang Virtual Thread để Main không khựng vì duyệt table / format log.
+        if (ticks % 1200 == 0 && statsVtRunning.compareAndSet(false, true)) {
+            Thread.ofVirtual().name("MT-Region-VT-Stats").start(() -> {
+                try {
+                    LOGGER.info("[MT_Region] {}", stats());
+                } catch (Throwable t) {
+                    LOGGER.debug("[MT_Region] stats VT lỗi", t);
+                } finally {
+                    statsVtRunning.set(false);
+                }
+            });
         }
         if (ticks % F3_WINDOW_TICKS == 0
-                && (ticks == F3_WINDOW_TICKS || (System.nanoTime() - lastF3ReadNanos) < 2_000_000_000L)) {
-            updateF3Lines();
+                && (ticks == F3_WINDOW_TICKS || (System.nanoTime() - lastF3ReadNanos) < 2_000_000_000L)
+                && f3VtRunning.compareAndSet(false, true)) {
+            Thread.ofVirtual().name("MT-Region-VT-F3").start(() -> {
+                try {
+                    updateF3Lines();
+                } catch (Throwable t) {
+                    LOGGER.debug("[MT_Region] F3 VT lỗi", t);
+                } finally {
+                    f3VtRunning.set(false);
+                }
+            });
         }
-        if (VERIFY_ENABLED && ticks % 200 == 0) {
-            List<String> violations = RegionDiagnostics.verify(engine);
-            if (!violations.isEmpty()) {
-                LOGGER.warn("[MT_Region] Diagnostics phát hiện {} vi phạm: {}", violations.size(), violations);
-            }
+        if (VERIFY_ENABLED && ticks % 200 == 0 && verifyVtRunning.compareAndSet(false, true)) {
+            Thread.ofVirtual().name("MT-Region-VT-Verify").start(() -> {
+                try {
+                    List<String> violations = RegionDiagnostics.verify(engine);
+                    if (!violations.isEmpty()) {
+                        LOGGER.warn("[MT_Region] Diagnostics phát hiện {} vi phạm: {}", violations.size(), violations);
+                    }
+                } catch (Throwable t) {
+                    LOGGER.debug("[MT_Region] verify VT lỗi", t);
+                } finally {
+                    verifyVtRunning.set(false);
+                }
+            });
         }
     }
 
@@ -156,11 +226,14 @@ public final class RegionDriver {
      * Một BARRIER cho cả stage thay vì một barrier cho mỗi pha / mỗi lần drain.
      * Mỗi region có việc chạy trọn phần của mình trên worker, liền một mạch:
      * <ul>
-     *   <li>STAGE_PRE: scheduled tick, random tick, rồi rút inbox.</li>
-     *   <li>STAGE_POST: rút inbox (hệ quả của block events), entity, block entity, rồi rút inbox.</li>
+     * <li>STAGE_PRE: scheduled tick, random tick, rồi rút inbox.</li>
+     * <li>STAGE_POST: rút inbox (hệ quả của block events), entity, block entity,
+     * rồi rút inbox.</li>
      * </ul>
-     * Region đang chờ gộp (pendingForward) chỉ chạy hàng đợi tick, phần inbox của nó để pass activate cuối tick xử lý.
-     * Việc chéo region còn dở sau stage vẫn nằm trong {@code engine.active} và được rút ở cuối tick.
+     * Region đang chờ gộp (pendingForward) chỉ chạy hàng đợi tick, phần inbox của
+     * nó để pass activate cuối tick xử lý.
+     * Việc chéo region còn dở sau stage vẫn nằm trong {@code engine.active} và được
+     * rút ở cuối tick.
      */
     public void runStage(int stage) {
         if (!engine.isLive() || !RegionEngine.MULTI_THREAD_ENABLED) {
@@ -169,12 +242,14 @@ public final class RegionDriver {
         final int p0 = stage == STAGE_PRE ? RegionEngine.PHASE_SCHEDULED : RegionEngine.PHASE_ENTITY;
         final int p1 = stage == STAGE_PRE ? RegionEngine.PHASE_RANDOM : RegionEngine.PHASE_BLOCK_ENTITY;
         engine.resetActing();
-        engine.exchangeBorders(); // chuyển bản ghi chéo biên của stage trước sang region đích (một stage trễ, cố định)
+        engine.exchangeBorders(); // chuyển bản ghi chéo biên của stage trước sang region đích (một stage trễ, cố
+                                  // định)
         final int epoch = ++stageEpoch;
         stageBuf.clear();
         // 1. region có hàng đợi tick trong các pha của stage
         collectPhaseRegions(p0, p1, epoch);
-        // 2. region đang có inbox chờ (trừ region đang chờ gộp: để activate ở cuối tick)
+        // 2. region đang có inbox chờ (trừ region đang chờ gộp: để activate ở cuối
+        // tick)
         Iterator<Region> it = engine.active.iterator();
         while (it.hasNext()) {
             Region r = it.next();
@@ -189,7 +264,8 @@ public final class RegionDriver {
             it.remove();
             addToStage(r, epoch);
         }
-        // 3. region có bản ghi chéo biên chờ chạy (chỉ cần stage, không cần thêm pass cuối tick)
+        // 3. region có bản ghi chéo biên chờ chạy (chỉ cần stage, không cần thêm pass
+        // cuối tick)
         engine.takeBorderRegions(stageTmp);
         for (int i = 0; i < stageTmp.size(); i++) {
             Region r = stageTmp.get(i);
@@ -205,30 +281,32 @@ public final class RegionDriver {
         }
         stageTmp.clear();
         if (!stageBuf.isEmpty()) {
-            // [TEMP DISABLED] Hotspot Sharding tạm tắt theo yêu cầu: không chẻ region ra nhiều worker nữa.
+            // [TEMP DISABLED] Hotspot Sharding tạm tắt theo yêu cầu: không chẻ region ra
+            // nhiều worker nữa.
             /*
-            shardedScheduledBuf.clear();
-            shardedEntityBuf.clear();
-            shardedBlockEntityBuf.clear();
-            for (int i = 0; i < stageBuf.size(); i++) {
-                Region r = stageBuf.get(i);
-                if (r.closed || r.state != RegionState.ACTIVE) {
-                    continue;
-                }
-                if (p0 <= RegionEngine.PHASE_SCHEDULED && p1 >= RegionEngine.PHASE_SCHEDULED
-                        && r.scheduledWork().size() >= ENTITY_SHARD_THRESHOLD) {
-                    shardedScheduledBuf.add(r);
-                }
-                if (p0 <= RegionEngine.PHASE_ENTITY && p1 >= RegionEngine.PHASE_ENTITY
-                        && r.entityTickQueue.size() >= ENTITY_SHARD_THRESHOLD) {
-                    shardedEntityBuf.add(r);
-                }
-                if (p0 <= RegionEngine.PHASE_BLOCK_ENTITY && p1 >= RegionEngine.PHASE_BLOCK_ENTITY
-                        && r.blockEntityTickQueue.size() >= ENTITY_SHARD_THRESHOLD) {
-                    shardedBlockEntityBuf.add(r);
-                }
-            }
-            */
+             * shardedScheduledBuf.clear();
+             * shardedEntityBuf.clear();
+             * shardedBlockEntityBuf.clear();
+             * for (int i = 0; i < stageBuf.size(); i++) {
+             * Region r = stageBuf.get(i);
+             * if (r.closed || r.state != RegionState.ACTIVE) {
+             * continue;
+             * }
+             * if (p0 <= RegionEngine.PHASE_SCHEDULED && p1 >= RegionEngine.PHASE_SCHEDULED
+             * && r.scheduledWork().size() >= ENTITY_SHARD_THRESHOLD) {
+             * shardedScheduledBuf.add(r);
+             * }
+             * if (p0 <= RegionEngine.PHASE_ENTITY && p1 >= RegionEngine.PHASE_ENTITY
+             * && r.entityTickQueue.size() >= ENTITY_SHARD_THRESHOLD) {
+             * shardedEntityBuf.add(r);
+             * }
+             * if (p0 <= RegionEngine.PHASE_BLOCK_ENTITY && p1 >=
+             * RegionEngine.PHASE_BLOCK_ENTITY
+             * && r.blockEntityTickQueue.size() >= ENTITY_SHARD_THRESHOLD) {
+             * shardedBlockEntityBuf.add(r);
+             * }
+             * }
+             */
             if (stage == STAGE_POST) {
                 engine.entitySnapshots.captureStage(stageBuf);
             }
@@ -239,40 +317,42 @@ public final class RegionDriver {
                 engine.setInStageScheduler(null);
             }
             /*
-            boolean ranSharded = false;
-            if (!shardedScheduledBuf.isEmpty()) {
-                for (int i = 0; i < shardedScheduledBuf.size(); i++) {
-                    runShardedScheduled(shardedScheduledBuf.get(i));
-                }
-                shardedScheduledBuf.clear();
-                ranSharded = true;
-            }
-            if (!shardedEntityBuf.isEmpty()) {
-                for (int i = 0; i < shardedEntityBuf.size(); i++) {
-                    runShardedEntities(shardedEntityBuf.get(i));
-                }
-                shardedEntityBuf.clear();
-                ranSharded = true;
-            }
-            if (!shardedBlockEntityBuf.isEmpty()) {
-                for (int i = 0; i < shardedBlockEntityBuf.size(); i++) {
-                    runShardedBlockEntities(shardedBlockEntityBuf.get(i));
-                }
-                shardedBlockEntityBuf.clear();
-                ranSharded = true;
-            }
-            if (ranSharded) {
-                LevelWriteBuffer.flush(engine);
-                engine.entityCrossBuffer.flush(engine);
-                engine.flushDirtyOut();
-            }
-            */
+             * boolean ranSharded = false;
+             * if (!shardedScheduledBuf.isEmpty()) {
+             * for (int i = 0; i < shardedScheduledBuf.size(); i++) {
+             * runShardedScheduled(shardedScheduledBuf.get(i));
+             * }
+             * shardedScheduledBuf.clear();
+             * ranSharded = true;
+             * }
+             * if (!shardedEntityBuf.isEmpty()) {
+             * for (int i = 0; i < shardedEntityBuf.size(); i++) {
+             * runShardedEntities(shardedEntityBuf.get(i));
+             * }
+             * shardedEntityBuf.clear();
+             * ranSharded = true;
+             * }
+             * if (!shardedBlockEntityBuf.isEmpty()) {
+             * for (int i = 0; i < shardedBlockEntityBuf.size(); i++) {
+             * runShardedBlockEntities(shardedBlockEntityBuf.get(i));
+             * }
+             * shardedBlockEntityBuf.clear();
+             * ranSharded = true;
+             * }
+             * if (ranSharded) {
+             * LevelWriteBuffer.flush(engine);
+             * engine.entityCrossBuffer.flush(engine);
+             * engine.flushDirtyOut();
+             * }
+             */
         }
     }
 
     /**
-     * Việc tick còn sót trong hàng đợi (xếp sau STAGE_POST, hoặc engine vừa live giữa tick): chạy hết trước khi
-     * gộp/tách ở cuối tick. Dùng chung đường gom và chạy batch với {@link #runStage}, nhưng không rút inbox/biên.
+     * Việc tick còn sót trong hàng đợi (xếp sau STAGE_POST, hoặc engine vừa live
+     * giữa tick): chạy hết trước khi
+     * gộp/tách ở cuối tick. Dùng chung đường gom và chạy batch với
+     * {@link #runStage}, nhưng không rút inbox/biên.
      */
     private void flushPhases() {
         if (!engine.isLive() || !RegionEngine.MULTI_THREAD_ENABLED) {
@@ -287,7 +367,8 @@ public final class RegionDriver {
     }
 
     /**
-     * Gom vào stageBuf mọi region có hàng đợi tick trong các pha [p0, p1]. Region đang đóng (không nên xảy ra) chạy
+     * Gom vào stageBuf mọi region có hàng đợi tick trong các pha [p0, p1]. Region
+     * đang đóng (không nên xảy ra) chạy
      * tại chỗ trên Main để không mất tick.
      */
     private void collectPhaseRegions(int p0, int p1, int epoch) {
@@ -313,7 +394,10 @@ public final class RegionDriver {
         }
     }
 
-    /** Chạy stageBuf song song (RegionScheduler tự ưu tiên region nặng trước), rồi Main áp ghi cấp level và đẩy dirty. */
+    /**
+     * Chạy stageBuf song song (RegionScheduler tự ưu tiên region nặng trước), rồi
+     * Main áp ghi cấp level và đẩy dirty.
+     */
     private void runStageBatch(Consumer<Region> work) {
         try {
             scheduler().runParallelBatch(engine, stageBuf, work);
@@ -326,7 +410,10 @@ public final class RegionDriver {
         }
     }
 
-    /** Chạy stageBuf theo mô hình actor động (cho phép đánh thức region ngay trong stage khi có tin nhắn đọc/trả lời). */
+    /**
+     * Chạy stageBuf theo mô hình actor động (cho phép đánh thức region ngay trong
+     * stage khi có tin nhắn đọc/trả lời).
+     */
     private void runStageBatchDynamic(Consumer<Region> work) {
         try {
             scheduler().runDynamicBatch(engine, stageBuf, work);
@@ -340,9 +427,12 @@ public final class RegionDriver {
     }
 
     /**
-     * Ghost overlay là ảnh chụp trạng thái lúc BẮT ĐẦU một barrier, chỉ để worker khác đọc nhất quán trong LÚC barrier
-     * đang chạy. Sau barrier mọi ghi đã hoàn tất và hiển thị, nên phải xóa ngay. Giữ tới cuối tick (như trước) làm
-     * bản ghi chéo biên giao ở stage kế trong cùng tick đọc phải trạng thái cũ, và redstone chéo chunk bị mất tín hiệu.
+     * Ghost overlay là ảnh chụp trạng thái lúc BẮT ĐẦU một barrier, chỉ để worker
+     * khác đọc nhất quán trong LÚC barrier
+     * đang chạy. Sau barrier mọi ghi đã hoàn tất và hiển thị, nên phải xóa ngay.
+     * Giữ tới cuối tick (như trước) làm
+     * bản ghi chéo biên giao ở stage kế trong cùng tick đọc phải trạng thái cũ, và
+     * redstone chéo chunk bị mất tín hiệu.
      */
     private void clearGhosts(List<Region> batch) {
         if (!RegionEngine.MULTI_THREAD_ENABLED) {
@@ -359,7 +449,10 @@ public final class RegionDriver {
         }
     }
 
-    /** Barrier multiblock: dùng lại scheduler, bộ đệm ghi và chuyển dirty của stage thường. */
+    /**
+     * Barrier multiblock: dùng lại scheduler, bộ đệm ghi và chuyển dirty của stage
+     * thường.
+     */
     void runMultiblockBatch(List<Region> regions, Consumer<Region> work) {
         engine.resetActing();
         stageBuf.clear();
@@ -375,7 +468,10 @@ public final class RegionDriver {
         });
     }
 
-    /** Chạy trên worker: lần đầu chạy đủ pha của stage, lần đánh thức lại trong stage chỉ rút inbox. */
+    /**
+     * Chạy trên worker: lần đầu chạy đủ pha của stage, lần đánh thức lại trong
+     * stage chỉ rút inbox.
+     */
     private void runRegionStage(Region r, int p0, int p1, int epoch) {
         Region pf = r.pendingForward.get();
         boolean merging = pf != null && pf != Region.RETIRING;
@@ -397,14 +493,18 @@ public final class RegionDriver {
                 }
             }
             if (!merging) {
-                runRegionWork(r); // hệ quả của chính stage này (neighbor update, dirty, hoặc tin nhắn inStage mới)
+                runRegionWork(r); // hệ quả của chính stage này (neighbor update, dirty, hoặc tin nhắn inStage
+                                  // mới)
             }
         } finally {
             engine.resetActing();
         }
     }
 
-    /** Chạy trên worker: chỉ hàng đợi tick của các pha [p0, p1], không rút inbox/biên. */
+    /**
+     * Chạy trên worker: chỉ hàng đợi tick của các pha [p0, p1], không rút
+     * inbox/biên.
+     */
     private void runRegionPhases(Region r, int p0, int p1) {
         engine.setActing(r);
         try {
@@ -416,7 +516,10 @@ public final class RegionDriver {
         }
     }
 
-    /** Thân của một pha cho một region (caller đã setActing, trừ khi region đã đóng và chạy tại chỗ trên Main). */
+    /**
+     * Thân của một pha cho một region (caller đã setActing, trừ khi region đã đóng
+     * và chạy tại chỗ trên Main).
+     */
     private void runPhaseBody(Region r, int phase) {
         switch (phase) {
             case RegionEngine.PHASE_SCHEDULED -> runScheduled(r);
@@ -432,11 +535,12 @@ public final class RegionDriver {
             return;
         }
         /*
-        if (RegionEngine.MULTI_THREAD_ENABLED && work.size() >= ENTITY_SHARD_THRESHOLD
-                && Thread.currentThread() instanceof RegionScheduler.RegionWorkerThread) {
-            return;
-        }
-        */
+         * if (RegionEngine.MULTI_THREAD_ENABLED && work.size() >=
+         * ENTITY_SHARD_THRESHOLD
+         * && Thread.currentThread() instanceof RegionScheduler.RegionWorkerThread) {
+         * return;
+         * }
+         */
         for (int i = 0; i < work.size(); i++) {
             runPhaseTask(work.get(i), r);
         }
@@ -491,13 +595,17 @@ public final class RegionDriver {
             return;
         }
         /*
-        // Region hotspot (>= ENTITY_SHARD_THRESHOLD) được chẻ ra toàn bộ pool sau runStageBatchDynamic.
-        if (RegionEngine.MULTI_THREAD_ENABLED && r.entityTickQueue.size() >= ENTITY_SHARD_THRESHOLD
-                && Thread.currentThread() instanceof RegionScheduler.RegionWorkerThread) {
-            return;
-        }
-        */
-        RegionScheduler.RegionWorkerThread wt = (Thread.currentThread() instanceof RegionScheduler.RegionWorkerThread w) ? w : null;
+         * // Region hotspot (>= ENTITY_SHARD_THRESHOLD) được chẻ ra toàn bộ pool sau
+         * runStageBatchDynamic.
+         * if (RegionEngine.MULTI_THREAD_ENABLED && r.entityTickQueue.size() >=
+         * ENTITY_SHARD_THRESHOLD
+         * && Thread.currentThread() instanceof RegionScheduler.RegionWorkerThread) {
+         * return;
+         * }
+         */
+        RegionScheduler.RegionWorkerThread wt = (Thread.currentThread() instanceof RegionScheduler.RegionWorkerThread w)
+                ? w
+                : null;
         int n = r.entityTickQueue.size();
         for (int i = 0; i < n; i++) {
             tickSingleEntity(r, i, wt);
@@ -506,7 +614,10 @@ public final class RegionDriver {
         r.entityTickChunks.clear();
     }
 
-    /** Chẻ một region có >= ENTITY_SHARD_THRESHOLD entity ra chạy song song trên toàn bộ worker pool. */
+    /**
+     * Chẻ một region có >= ENTITY_SHARD_THRESHOLD entity ra chạy song song trên
+     * toàn bộ worker pool.
+     */
     private void runShardedEntities(Region r) {
         int n = r.entityTickQueue.size();
         if (n == 0 || r.closed || r.state != RegionState.ACTIVE) {
@@ -515,7 +626,8 @@ public final class RegionDriver {
         r.entitySharded = true;
         try {
             scheduler().runShardedIndexBatch(n, idx -> {
-                RegionScheduler.RegionWorkerThread wt = (Thread.currentThread() instanceof RegionScheduler.RegionWorkerThread w) ? w : null;
+                RegionScheduler.RegionWorkerThread wt = (Thread
+                        .currentThread() instanceof RegionScheduler.RegionWorkerThread w) ? w : null;
                 engine.setActing(r);
                 try {
                     tickSingleEntity(r, idx, wt);
@@ -569,11 +681,12 @@ public final class RegionDriver {
             return;
         }
         /*
-        if (RegionEngine.MULTI_THREAD_ENABLED && r.blockEntityTickQueue.size() >= ENTITY_SHARD_THRESHOLD
-                && Thread.currentThread() instanceof RegionScheduler.RegionWorkerThread) {
-            return;
-        }
-        */
+         * if (RegionEngine.MULTI_THREAD_ENABLED && r.blockEntityTickQueue.size() >=
+         * ENTITY_SHARD_THRESHOLD
+         * && Thread.currentThread() instanceof RegionScheduler.RegionWorkerThread) {
+         * return;
+         * }
+         */
         int n = r.blockEntityTickQueue.size();
         for (int i = 0; i < n; i++) {
             tickSingleBlockEntity(r, i);
@@ -609,18 +722,36 @@ public final class RegionDriver {
         if (ticker.isRemoved()) {
             return;
         }
+        String typeId = ticker.getType();
+        String modId = null;
+        java.util.concurrent.locks.ReentrantLock modLock = null;
+        if (typeId != null && !typeId.startsWith("minecraft:")) {
+            modId = Thanhhoa.mt_region.core.gate.ModAcl.modIdOf(typeId);
+            modLock = Thanhhoa.mt_region.core.gate.ModAcl.lockFor(modId);
+        }
+        if (modLock != null) {
+            modLock.lock();
+        }
         try {
             ticker.tick();
         } catch (Throwable ex) {
-            Thanhhoa.mt_region.core.gate.ModAcl.recordWorkerFailure(
-                    Thanhhoa.mt_region.core.gate.ModAcl.modIdOf(ticker.getType()), ex);
+            if (modId == null) {
+                modId = Thanhhoa.mt_region.core.gate.ModAcl.modIdOf(typeId);
+            }
+            Thanhhoa.mt_region.core.gate.ModAcl.recordWorkerFailure(modId, ex);
             recordPhaseFailure(r, ex);
+        } finally {
+            if (modLock != null) {
+                modLock.unlock();
+            }
         }
     }
 
-    /** Đếm lỗi theo (loại exception + frame trên cùng) để chỉ in stack trace đầy đủ một lần cho mỗi kiểu lỗi. */
-    private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong> failureCounts =
-            new java.util.concurrent.ConcurrentHashMap<>();
+    /**
+     * Đếm lỗi theo (loại exception + frame trên cùng) để chỉ in stack trace đầy đủ
+     * một lần cho mỗi kiểu lỗi.
+     */
+    private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong> failureCounts = new java.util.concurrent.ConcurrentHashMap<>();
 
     private void runPhaseTask(Runnable t, Region r) {
         try {
@@ -634,7 +765,8 @@ public final class RegionDriver {
         engine.metrics.taskFailed.increment();
         StackTraceElement[] st = ex.getStackTrace();
         String key = ex.getClass().getName() + "@" + (st.length > 0 ? st[0] : "?");
-        long n = failureCounts.computeIfAbsent(key, k -> new java.util.concurrent.atomic.AtomicLong()).incrementAndGet();
+        long n = failureCounts.computeIfAbsent(key, k -> new java.util.concurrent.atomic.AtomicLong())
+                .incrementAndGet();
         if (n == 1) {
             LOGGER.error("[MT_Region] tick task lỗi (lần đầu của kiểu lỗi này, region {})", r.id, ex);
         } else if (n % 1000 == 0) {
@@ -655,7 +787,8 @@ public final class RegionDriver {
     private RegionScheduler scheduler() {
         RegionScheduler s = scheduler;
         if (s == null) {
-            int threads = Integer.getInteger("mt_region.threads", Math.max(2, Runtime.getRuntime().availableProcessors() / 2));
+            int threads = Integer.getInteger("mt_region.threads",
+                    Math.max(2, Runtime.getRuntime().availableProcessors() / 2));
             if (RegionScheduler.SHARED_ENABLED) {
                 s = RegionScheduler.shared(threads);
             } else {
@@ -675,7 +808,8 @@ public final class RegionDriver {
             }
             activeBatchBuf.sort(BY_ID_DESC);
             if (RegionEngine.MULTI_THREAD_ENABLED) {
-                // Main: chỉ gộp (activate) region có pendingForward. Phần còn lại giao hết cho worker.
+                // Main: chỉ gộp (activate) region có pendingForward. Phần còn lại giao hết cho
+                // worker.
                 parallelBuf.clear();
                 for (int i = 0; i < activeBatchBuf.size(); i++) {
                     Region r = activeBatchBuf.get(i);
@@ -744,7 +878,10 @@ public final class RegionDriver {
         }
     }
 
-    /** Chạy inbox + dirty cho một region (dùng chung cho cả Main-thread và worker song song). */
+    /**
+     * Chạy inbox + dirty cho một region (dùng chung cho cả Main-thread và worker
+     * song song).
+     */
     private void runRegionWork(Region r) {
         engine.drainInbox(r, DRAIN_BUDGET);
         drainDirty(r);
@@ -792,7 +929,10 @@ public final class RegionDriver {
         }
     }
 
-    /** Trả về 3 dòng thông số luồng/barrier cho F3 menu (đánh dấu đang được xem để kích hoạt cập nhật mỗi 10 tick). */
+    /**
+     * Trả về 3 dòng thông số luồng/barrier cho F3 menu (đánh dấu đang được xem để
+     * kích hoạt cập nhật mỗi 10 tick).
+     */
     public String[] f3Lines() {
         lastF3ReadNanos = System.nanoTime();
         return f3Lines;
@@ -884,7 +1024,7 @@ public final class RegionDriver {
         } else {
             line4 = "[MT_Region] top=none";
         }
-        f3Lines = new String[]{line1, line2, line3, line4};
+        f3Lines = new String[] { line1, line2, line3, line4 };
     }
 
     public String stats() {

@@ -35,6 +35,7 @@
     "HopperCrossRegionMixin",
     "DropperCrossRegionMixin",
     "ServerLevelSendBlockUpdatedGuardMixin",
+    "ServerLevelPlaySoundGuardMixin",
     "EntityPortalGuardMixin",
     "BlockDropCaptureMixin",
     "LevelSnapshotCaptureMixin",

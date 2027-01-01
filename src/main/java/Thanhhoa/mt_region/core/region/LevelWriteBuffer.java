@@ -183,6 +183,59 @@ public final class LevelWriteBuffer {
         return true;
     }
 
+    /**
+     * Phiên bản không cấp phát lambda + gộp trùng (dedup O(1)) theo {@code BlockPos} cho
+     * {@link ServerLevel#sendBlockUpdated}: nhiều lần cập nhật cùng vị trí trong 1 barrier chỉ gửi 1 lần cuối
+     * (giữ {@code oldState} đầu tiên, cập nhật {@code newState} mới nhất, OR {@code flags}).
+     */
+    public static boolean tryBufferBlockUpdate(ServerLevel level, BlockPos pos,
+                                               BlockState oldState, BlockState newState, int flags) {
+        if (!RegionEngine.isRegionWorker()) {
+            return false;
+        }
+        Region r = RegionEngine.currentWorkerRegion();
+        RegionEngine engine = RegionEngine.currentWorkerEngine();
+        if (r == null || engine == null) {
+            return false;
+        }
+        long key = pos.asLong();
+        if (r.entitySharded) {
+            synchronized (r.bufferedUpdatePos) {
+                recordBlockUpdate(r, engine, level, key, pos, oldState, newState, flags);
+            }
+            return true;
+        }
+        recordBlockUpdate(r, engine, level, key, pos, oldState, newState, flags);
+        return true;
+    }
+
+    private static void recordBlockUpdate(Region r, RegionEngine engine, ServerLevel level, long key,
+                                          BlockPos pos, BlockState oldState, BlockState newState, int flags) {
+        var idxMap = r.bufferedUpdateIndex;
+        if (idxMap == null) {
+            idxMap = new it.unimi.dsi.fastutil.longs.Long2IntOpenHashMap(8);
+            idxMap.defaultReturnValue(-1);
+            r.bufferedUpdateIndex = idxMap;
+        }
+        int existing = idxMap.get(key);
+        if (existing >= 0) {
+            r.bufferedUpdateNew.set(existing, newState);
+            r.bufferedUpdateFlags.set(existing, r.bufferedUpdateFlags.getInt(existing) | flags);
+            return;
+        }
+        boolean wasEmpty = r.bufferedUpdatePos.isEmpty();
+        int idx = r.bufferedUpdatePos.size();
+        r.bufferedUpdateLevels.add(level);
+        r.bufferedUpdatePos.add(pos.immutable());
+        r.bufferedUpdateOld.add(oldState);
+        r.bufferedUpdateNew.add(newState);
+        r.bufferedUpdateFlags.add(flags);
+        idxMap.put(key, idx);
+        if (wasEmpty) {
+            engine.pendingLevelWrites.add(r);
+        }
+    }
+
     /** Chỉ gọi trên Main, ngay sau barrier. */
     @SuppressWarnings({"unchecked", "rawtypes"})
     public static void flush(RegionEngine engine) {
@@ -282,6 +335,29 @@ public final class LevelWriteBuffer {
                 r.bufferedBlockEventBlocks.clear();
                 r.bufferedBlockEventIds.clear();
                 r.bufferedBlockEventParams.clear();
+            }
+            int bu = r.bufferedUpdatePos.size();
+            if (bu > 0) {
+                for (int j = 0; j < bu; j++) {
+                    try {
+                        r.bufferedUpdateLevels.get(j).sendBlockUpdated(
+                                r.bufferedUpdatePos.get(j),
+                                r.bufferedUpdateOld.get(j),
+                                r.bufferedUpdateNew.get(j),
+                                r.bufferedUpdateFlags.getInt(j));
+                    } catch (Throwable ex) {
+                        engine.metrics.taskFailed.increment();
+                        LOGGER.error("[MT_Region] bufferedBlockUpdate lỗi (region {})", r.id, ex);
+                    }
+                }
+                r.bufferedUpdateLevels.clear();
+                r.bufferedUpdatePos.clear();
+                r.bufferedUpdateOld.clear();
+                r.bufferedUpdateNew.clear();
+                r.bufferedUpdateFlags.clear();
+                if (r.bufferedUpdateIndex != null) {
+                    r.bufferedUpdateIndex.clear();
+                }
             }
         }
         pending.clear();

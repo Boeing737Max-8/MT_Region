@@ -13,6 +13,7 @@ import org.slf4j.Logger;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * Anti-Corruption Layer: chỗ duy nhất quyết định code ngoài vanilla có được vào engine không.
@@ -26,6 +27,12 @@ public final class ModAcl {
     /** Số lỗi trên worker trước khi tự ngắt cầu chì đẩy mod về Main (<= 0 để tắt). */
     public static final int FUSE_THRESHOLD = Integer.getInteger("mt_region.fuseThreshold", 3);
     private static final Set<String> PARALLEL = ConcurrentHashMap.newKeySet();
+    /**
+     * Mod được phép chạy trên worker NHƯNG giữ 1 ReentrantLock riêng theo modId (tránh tự race nội bộ mod,
+     * không chặn Main / vanilla / mod khác). Cấu hình qua -Dmt_region.lockedMods=modA,modB (mặc định: easy_villagers).
+     */
+    private static final Set<String> MOD_LOCKED = ConcurrentHashMap.newKeySet();
+    private static final ConcurrentHashMap<String, ReentrantLock> MOD_LOCKS = new ConcurrentHashMap<>();
     private static final Set<String> BLACKLIST = ConcurrentHashMap.newKeySet();
     private static final Set<String> FUSE_TRIPPED = ConcurrentHashMap.newKeySet();
     private static final ConcurrentHashMap<String, AtomicInteger> FUSE_COUNTS = new ConcurrentHashMap<>();
@@ -36,6 +43,12 @@ public final class ModAcl {
         for (String id : System.getProperty("mt_region.parallelMods", "").split(",")) {
             if (!id.isBlank()) {
                 PARALLEL.add(id.trim());
+            }
+        }
+        // Chế độ MOD_LOCKED (mỗi mod 1 lock riêng trên worker): mặc định bật cho easy_villagers.
+        for (String id : System.getProperty("mt_region.lockedMods", "easy_villagers").split(",")) {
+            if (!id.isBlank()) {
+                allowModLocked(id.trim());
             }
         }
         // Blacklist tường minh luôn thắng allowlist: -Dmt_region.blacklistMods=modX,modY
@@ -70,6 +83,32 @@ public final class ModAcl {
         }
         BLACKLIST.add(normalized);
         PARALLEL.remove(normalized);
+        MOD_LOCKED.remove(normalized);
+    }
+
+    /** Cho phép mod chạy trên worker nhưng tuần tự hóa nội bộ mod bằng 1 ReentrantLock riêng. */
+    public static void allowModLocked(String modId) {
+        if (modId == null || modId.isBlank()) {
+            return;
+        }
+        String normalized = modId.trim();
+        if (VANILLA.equals(normalized) || BLACKLIST.contains(normalized)) {
+            return;
+        }
+        MOD_LOCKED.add(normalized);
+        MOD_LOCKS.computeIfAbsent(normalized, k -> new ReentrantLock());
+    }
+
+    /** Trả về ReentrantLock nếu mod đang ở chế độ MOD_LOCKED; null với vanilla / PARALLEL. */
+    public static ReentrantLock lockFor(String modId) {
+        if (modId == null || !MOD_LOCKED.contains(modId)) {
+            return null;
+        }
+        return MOD_LOCKS.computeIfAbsent(modId, k -> new ReentrantLock());
+    }
+
+    public static boolean isModLocked(String modId) {
+        return modId != null && !BLACKLIST.contains(modId) && MOD_LOCKED.contains(modId);
     }
 
     /** @return true nếu mod đang bị blacklist tường minh hoặc chưa được cấp phép song song (auto-blacklist). */
@@ -97,7 +136,8 @@ public final class ModAcl {
             return false;
         }
         String normalized = modId.trim();
-        if (VANILLA.equals(normalized) || BLACKLIST.contains(normalized) || !PARALLEL.contains(normalized)) {
+        if (VANILLA.equals(normalized) || BLACKLIST.contains(normalized)
+                || (!PARALLEL.contains(normalized) && !MOD_LOCKED.contains(normalized))) {
             return false;
         }
         int count = FUSE_COUNTS.computeIfAbsent(normalized, k -> new AtomicInteger()).incrementAndGet();
@@ -167,6 +207,6 @@ public final class ModAcl {
             return false;
         }
         String modId = id.substring(0, colon);
-        return !BLACKLIST.contains(modId) && PARALLEL.contains(modId);
+        return !BLACKLIST.contains(modId) && (PARALLEL.contains(modId) || MOD_LOCKED.contains(modId));
     }
 }

@@ -85,9 +85,12 @@ public final class RegionScheduler {
     private int curActiveWorkers;
     private boolean curDynamic;
 
-    /** Pool dùng chung giữa các dimension (Overworld/Nether/End). Tắt bằng -Dmt_region.sharedScheduler=false. */
-    public static final boolean SHARED_ENABLED =
-            !"false".equalsIgnoreCase(System.getProperty("mt_region.sharedScheduler", "true"));
+    /**
+     * Pool dùng chung giữa các dimension (Overworld/Nether/End). Tắt bằng
+     * -Dmt_region.sharedScheduler=false.
+     */
+    public static final boolean SHARED_ENABLED = !"false"
+            .equalsIgnoreCase(System.getProperty("mt_region.sharedScheduler", "true"));
     private static volatile RegionScheduler SHARED;
 
     public static RegionScheduler shared(int threads) {
@@ -357,7 +360,7 @@ public final class RegionScheduler {
     }
 
     private void dispatchAndAwait(RegionEngine targetEngine, List<Region> order, Consumer<Region> work,
-                                  int n, int workerCount, boolean dynamic) {
+            int n, int workerCount, boolean dynamic) {
         busySum.set(0L);
         busyMax.set(0L);
         curEngine = targetEngine;
@@ -452,8 +455,10 @@ public final class RegionScheduler {
     }
 
     /**
-     * Số region nhiều hơn số worker thì tính {@code workScore} một lần rồi sắp xếp nặng trước,
-     * tránh gọi lại {@code pendingWeight()} (và {@code ConcurrentLinkedQueue.size()}) O(N log N) lần.
+     * Số region nhiều hơn số worker thì tính {@code workScore} một lần rồi sắp xếp
+     * nặng trước,
+     * tránh gọi lại {@code pendingWeight()} (và
+     * {@code ConcurrentLinkedQueue.size()}) O(N log N) lần.
      */
     public static List<Region> heaviestFirst(List<Region> batch, int workers) {
         if (batch.size() <= workers) {
@@ -472,10 +477,36 @@ public final class RegionScheduler {
         return sortByWorkScore(buf);
     }
 
+    private static final int PARTITION_THRESHOLD = 128;
+    private static final int HEAVY_SCORE_THRESHOLD = 200; // ~200 µs EMA hoặc >= 25 entity
+
     private static List<Region> sortByWorkScore(ArrayList<Region> order) {
-        for (int i = 0, n = order.size(); i < n; i++) {
+        int n = order.size();
+        for (int i = 0; i < n; i++) {
             Region r = order.get(i);
             r.workScore = r.pendingWeight();
+        }
+        if (n > PARTITION_THRESHOLD) {
+            // O(N) two-pointer partition cho batch lớn (1000+ chunk): đẩy region nặng lên
+            // đầu, khỏi tốn O(N log N) trên Main.
+            int left = 0;
+            int right = n - 1;
+            while (left < right) {
+                while (left < right && order.get(left).workScore >= HEAVY_SCORE_THRESHOLD) {
+                    left++;
+                }
+                while (left < right && order.get(right).workScore < HEAVY_SCORE_THRESHOLD) {
+                    right--;
+                }
+                if (left < right) {
+                    Region tmp = order.get(left);
+                    order.set(left, order.get(right));
+                    order.set(right, tmp);
+                    left++;
+                    right--;
+                }
+            }
+            return order;
         }
         order.sort(BY_WORK_SCORE_DESC);
         return order;

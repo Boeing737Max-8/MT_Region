@@ -23,9 +23,8 @@ public abstract class ServerLevelSendBlockUpdatedGuardMixin {
         if (!RegionEngine.isRegionWorker()) {
             return;
         }
-        BlockPos immutablePos = pos.immutable();
         ServerLevel self = (ServerLevel) (Object) this;
-        if (LevelWriteBuffer.tryBuffer(() -> self.sendBlockUpdated(immutablePos, oldState, newState, flags))) {
+        if (LevelWriteBuffer.tryBufferBlockUpdate(self, pos, oldState, newState, flags)) {
             ci.cancel();
         }
     }

@@ -27,7 +27,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * (không cần phụ thuộc vào các lớp nội bộ như RegionGate/RegionEngine).
  */
 public final class MtRegionApi {
-    public static final int API_VERSION = 2;
+    public static final int API_VERSION = 3;
     private static final String MOD_BE_MODE = System.getProperty("mt_region.modBlockEntity", "auto");
     private static final Set<Class<? extends BlockEntity>> MAIN_THREAD_BLOCK_ENTITIES = ConcurrentHashMap.newKeySet();
     private static final List<String> MAIN_THREAD_BE_PREFIXES = new CopyOnWriteArrayList<>();
@@ -69,6 +69,26 @@ public final class MtRegionApi {
     /** @return true nếu mod bị blacklist tường minh hoặc đang bị auto-blacklist (chưa khai parallel). */
     public static boolean isBlacklisted(String modId) {
         return ModAcl.isBlacklisted(modId);
+    }
+
+    /**
+     * Khai báo mod được phép chạy trên worker nhưng tuần tự hóa nội bộ bằng 1 {@code ReentrantLock} riêng theo {@code modId}
+     * (tránh tự race giữa các block/entity của cùng mod, không chặn Main / vanilla / mod khác).
+     */
+    public static void declareModLocked(String modId) {
+        if (modId != null && !modId.isBlank()) {
+            ModAcl.allowModLocked(modId.trim());
+        }
+    }
+
+    /** @return true nếu mod đang ở chế độ {@code MOD_LOCKED}. */
+    public static boolean isModLocked(String modId) {
+        return ModAcl.isModLocked(modId);
+    }
+
+    /** Gỡ trạng thái cầu chì (circuit breaker) cho mod đã bị tự ngắt về Main. */
+    public static void resetFuse(String modId) {
+        ModAcl.resetFuse(modId);
     }
 
     /** @return true nếu mod được phép chạy song song trên worker. */
