@@ -30,10 +30,10 @@ public abstract class EntityQueryGuardMixin {
     @Unique
     private static final double MAX_ENTITY_RADIUS = 2.0;
 
-    /** Công tắc Bước 1: -Dmt_region.entityRead=live|empty (mặc định empty). */
+    /** Công tắc Bước 1: -Dmt_region.entityRead=live|empty (mặc định live). */
     @Unique
     private static final boolean ENTITY_READ_LIVE =
-            "live".equalsIgnoreCase(System.getProperty("mt_region.entityRead", "empty"));
+            !"empty".equalsIgnoreCase(System.getProperty("mt_region.entityRead", "live"));
 
     @Unique
     private boolean mt_region$mayQuery(AABB bounds) {

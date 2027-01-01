@@ -1,5 +1,7 @@
 package Thanhhoa.mt_region.mixin;
 
+import Thanhhoa.mt_region.util.CachedDirections;
+import net.minecraft.core.Direction;
 import net.minecraft.world.level.block.RedStoneWireBlock;
 import org.objectweb.asm.Opcodes;
 import org.spongepowered.asm.mixin.Mixin;
@@ -39,5 +41,16 @@ public abstract class RedStoneWireBlockMixin {
     )
     private boolean mt_region$getShouldSignal(RedStoneWireBlock instance) {
         return this.mt_region$shouldSignal.get();
+    }
+
+    @Redirect(
+            method = {"updatePowerStrength", "checkCornerChangeAt", "onRemove"},
+            at = @At(
+                    value = "INVOKE",
+                    target = "Lnet/minecraft/core/Direction;values()[Lnet/minecraft/core/Direction;"
+            )
+    )
+    private Direction[] mt_region$cachedDirections() {
+        return CachedDirections.ALL;
     }
 }

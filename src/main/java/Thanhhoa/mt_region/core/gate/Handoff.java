@@ -12,4 +12,14 @@ public interface Handoff {
     long chunkKey();
 
     void run(Region owner);
+
+    /** true nếu tin nhắn được phép đánh thức region đích ngay trong cùng stage (chỉ dùng cho đọc/trả lời). */
+    default boolean inStage() {
+        return false;
+    }
+
+    /** Số hop hiện tại của chuỗi tin nhắn trong stage. */
+    default int hop() {
+        return 0;
+    }
 }

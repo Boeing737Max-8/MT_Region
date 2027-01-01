@@ -2,6 +2,7 @@ package Thanhhoa.mt_region.mixin;
 
 import Thanhhoa.mt_region.core.gate.RegionGate;
 import Thanhhoa.mt_region.core.gate.RegionGateProvider;
+import Thanhhoa.mt_region.core.region.Region;
 import Thanhhoa.mt_region.core.region.RegionEngine;
 import Thanhhoa.mt_region.core.region.RegionScheduler;
 import com.mojang.logging.LogUtils;
@@ -63,13 +64,14 @@ public abstract class EntityWriteTripwireMixin {
             return null;
         }
         long chunkKey = ChunkPos.asLong(self.blockPosition());
-        if (gate.owns(chunkKey)) {
+        Region acting = gate.engine().acting();
+        if (gate.owns(chunkKey) && (acting == null || !acting.entitySharded)) {
             return null;
         }
         RegionEngine engine = gate.engine();
         engine.metrics.recordEntityCrossWrite(method);
-        mt_region$LOGGER.debug("[MT_Region] Entity write tripwire: worker sửa chéo {} trên {} tại chunk {}",
-                method, self.getType().getDescriptionId(), chunkKey);
+        // mt_region$LOGGER.debug("[MT_Region] Entity write tripwire: worker sửa chéo {} trên {} tại chunk {}",
+        //         method, self.getType().getDescriptionId(), chunkKey);
         return engine;
     }
 
@@ -98,6 +100,10 @@ public abstract class EntityWriteTripwireMixin {
         RegionEngine engine = mt_region$crossEngine("hurt");
         if (engine != null && ENTITY_CROSS_QUEUE) {
             Entity self = (Entity) (Object) this;
+            if (!self.isAlive() || self.isInvulnerableTo(source)) {
+                cir.setReturnValue(false);
+                return;
+            }
             engine.entityCrossBuffer.enqueue(() -> self.hurt(source, amount));
             cir.setReturnValue(false);
         }

@@ -18,9 +18,8 @@ public abstract class BlockEventGuardMixin {
 
     @Inject(method = "blockEvent", at = @At("HEAD"), cancellable = true)
     private void mt_region$bufferBlockEvent(BlockPos pos, Block block, int eventId, int eventParam, CallbackInfo ci) {
-        BlockPos immutable = pos.immutable();
         ServerLevel self = (ServerLevel) (Object) this;
-        if (LevelWriteBuffer.tryBuffer(() -> self.blockEvent(immutable, block, eventId, eventParam))) {
+        if (LevelWriteBuffer.tryBufferBlockEvent(self, pos, block, eventId, eventParam)) {
             ci.cancel();
         }
     }

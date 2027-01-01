@@ -19,6 +19,10 @@ public final class EntityCrossBuffer {
         queue.add(action);
     }
 
+    public void clear() {
+        queue.clear();
+    }
+
     public void flush(RegionEngine engine) {
         if (queue.isEmpty()) {
             return;

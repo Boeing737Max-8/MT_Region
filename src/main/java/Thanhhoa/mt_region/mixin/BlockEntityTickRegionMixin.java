@@ -1,6 +1,5 @@
 package Thanhhoa.mt_region.mixin;
 
-import Thanhhoa.mt_region.core.gate.ModAcl;
 import Thanhhoa.mt_region.core.gate.RegionGate;
 import Thanhhoa.mt_region.core.gate.RegionGateProvider;
 import Thanhhoa.mt_region.core.gate.TickRouter;
@@ -47,16 +46,10 @@ public abstract class BlockEntityTickRegionMixin {
             return;
         }
         long chunkKey = ChunkPos.asLong(ticker.getPos());
-        if (MultiblockCore.hasAdapters()
-                && mt_region$multiblocks.offer(((Level) (Object) this).getBlockEntity(ticker.getPos()), ticker)) {
-            return;
-        }
-        if (ModAcl.blockEntityOnMain((Level) (Object) this, ticker)) {
-            ticker.tick();
-            return;
-        }
-        switch (TickRouter.classify(gate, chunkKey)) {
-            case PASS, OWNED -> ticker.tick();
+        switch (TickRouter.route(gate, chunkKey, (Level) (Object) this, ticker, mt_region$multiblocks)) {
+            case MULTIBLOCK -> {
+            }
+            case PASS, OWNED, MAIN -> ticker.tick();
             case DISPATCH -> {
                 Region target = TickRouter.claim(gate, chunkKey, RegionEngine.PHASE_BLOCK_ENTITY);
                 if (target != null) {

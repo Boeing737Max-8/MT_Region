@@ -228,6 +228,14 @@ public abstract class PoiManagerSyncMixin {
     @WrapMethod(method = "ensureLoadedAndValid")
     private void mt_region$syncEnsureLoaded(LevelReader levelReader, BlockPos pos, int coordinateOffset,
                                             Operation<Void> original) {
+        if (Thanhhoa.mt_region.core.region.RegionEngine.isRegionWorker()) {
+            // Worker không được nạp chunk (ServerChunkCacheMixin trả null -> IllegalStateException ở Level.getChunk).
+            BlockPos immutablePos = pos.immutable();
+            PoiManager self = (PoiManager) (Object) this;
+            Thanhhoa.mt_region.core.region.LevelWriteBuffer.tryBuffer(
+                    () -> self.ensureLoadedAndValid(levelReader, immutablePos, coordinateOffset));
+            return;
+        }
         synchronized (this) {
             original.call(levelReader, pos, coordinateOffset);
         }

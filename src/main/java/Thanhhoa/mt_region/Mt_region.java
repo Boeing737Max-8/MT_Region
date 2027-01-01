@@ -1,6 +1,6 @@
 package Thanhhoa.mt_region;
 
-import Thanhhoa.mt_region.api.MtRegionApi;
+import Thanhhoa.mt_region.compat.MekanismCompat;
 import com.mojang.logging.LogUtils;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -22,16 +22,8 @@ public class Mt_region {
     }
 
     private void commonSetup(final FMLCommonSetupEvent event) {
-        // Chủ động giữ trên Main các BlockEntity đa chunk / mạng dùng chung của mod ngoài chưa thread-safe.
-        MtRegionApi.keepBlockEntityPackageOnMain("mekanism.common.tile.prefab.TileEntityMultiblock");
-        MtRegionApi.keepBlockEntityPackageOnMain("mekanism.common.tile.prefab.TileEntityStructuralMultiblock");
-        MtRegionApi.keepBlockEntityPackageOnMain("mekanism.common.tile.transmitter.");
-        Thanhhoa.mt_region.api.DeclaredAdapter.of("mekanism")
-                .member("mekanism.common.tile.prefab.TileEntityMultiblock", "getStructure")
-                .onMain("mekanism.common.tile.prefab.TileEntityStructuralMultiblock")
-                .positions("getMultiblockData.locations")
-                .formedWhen("getMultiblockData.isFormed")
-                .register();
+        // Chỉ cài đặt hỗ trợ riêng cho Mekanism; toàn bộ mod lạ khác bị auto-blacklist về Main qua ModAcl.
+        MekanismCompat.install();
         LOGGER.info("[MT_Region] Common setup initialized");
     }
 

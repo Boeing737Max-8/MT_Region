@@ -32,7 +32,7 @@ public abstract class ServerLevelEntityMixin {
             return;
         }
         ServerLevel self = (ServerLevel) (Object) this;
-        gate.post(chunkKey, new Handoff() {
+        boolean sent = gate.post(chunkKey, new Handoff() {
             @Override
             public long chunkKey() {
                 return chunkKey;
@@ -43,6 +43,8 @@ public abstract class ServerLevelEntityMixin {
                 self.addFreshEntity(entity);
             }
         });
-        cir.setReturnValue(false);
+        // Phải trả true khi handoff đã được nhận để caller (như BeehiveBlockEntity.releaseOccupant)
+        // không tưởng spawn thất bại rồi giữ lại và nhân bản entity mỗi tick.
+        cir.setReturnValue(sent);
     }
 }

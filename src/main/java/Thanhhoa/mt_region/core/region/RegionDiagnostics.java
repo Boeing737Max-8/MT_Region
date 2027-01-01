@@ -96,7 +96,7 @@ public final class RegionDiagnostics {
             if (!r.crossLinked && !r.bridgeChunks.isEmpty()) {
                 v.add("I13: region " + r.id + " crossLinked=false nhưng còn bridgeChunks=" + r.bridgeChunks.size());
             } else if (r.crossLinked) {
-                for (long bck : r.bridgeChunks) {
+                for (long bck : r.bridgeChunks.toLongArray()) {
                     if (e.chunkIndex.getEntry(bck) == null) {
                         v.add("I13: region " + r.id + " bridgeChunk " + bck + " không còn trong chunkIndex");
                         break;

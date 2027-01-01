@@ -1,6 +1,12 @@
 package Thanhhoa.mt_region.core.region;
 
 import com.mojang.logging.LogUtils;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.ticks.LevelTicks;
 import net.minecraft.world.ticks.ScheduledTick;
 import org.slf4j.Logger;
@@ -31,10 +37,16 @@ public final class LevelWriteBuffer {
             return false;
         }
         Region r = RegionEngine.currentWorkerRegion();
-        if (r == null) {
+        RegionEngine engine = RegionEngine.currentWorkerEngine();
+        if (r == null || engine == null) {
             return false;
         }
-        r.levelWrites.add(task);
+        var writes = r.levelWrites();
+        boolean wasEmpty = writes.isEmpty();
+        writes.add(task);
+        if (wasEmpty) {
+            engine.pendingLevelWrites.add(r);
+        }
         return true;
     }
 
@@ -44,24 +56,143 @@ public final class LevelWriteBuffer {
             return false;
         }
         Region r = RegionEngine.currentWorkerRegion();
-        if (r == null) {
+        RegionEngine engine = RegionEngine.currentWorkerEngine();
+        if (r == null || engine == null) {
             return false;
         }
+        if (r.entitySharded) {
+            synchronized (r.bufferedTickItems) {
+                boolean wasEmpty = r.bufferedTickItems.isEmpty();
+                r.bufferedTickLists.add(list);
+                r.bufferedTickItems.add(tick);
+                if (wasEmpty) {
+                    engine.pendingLevelWrites.add(r);
+                }
+            }
+            return true;
+        }
+        boolean wasEmpty = r.bufferedTickItems.isEmpty();
         r.bufferedTickLists.add(list);
         r.bufferedTickItems.add(tick);
+        if (wasEmpty) {
+            engine.pendingLevelWrites.add(r);
+        }
         return true;
     }
 
-    /** Chỉ gọi trên Main, ngay sau barrier. Chạy ngoài worker nên tryBuffer() trả false và vanilla chạy thẳng. */
+    /** Phiên bản không cấp phát lambda cho randomTick của block mod. */
+    public static boolean tryBufferRandomBlock(ServerLevel level, BlockPos pos, BlockState state) {
+        if (!RegionEngine.isRegionWorker()) {
+            return false;
+        }
+        Region r = RegionEngine.currentWorkerRegion();
+        RegionEngine engine = RegionEngine.currentWorkerEngine();
+        if (r == null || engine == null) {
+            return false;
+        }
+        BlockPos p = pos.immutable();
+        if (r.entitySharded) {
+            synchronized (r.bufferedRandomBlockPos) {
+                boolean wasEmpty = r.bufferedRandomBlockPos.isEmpty();
+                r.bufferedRandomBlockLevels.add(level);
+                r.bufferedRandomBlockPos.add(p);
+                r.bufferedRandomBlockStates.add(state);
+                if (wasEmpty) {
+                    engine.pendingLevelWrites.add(r);
+                }
+            }
+            return true;
+        }
+        boolean wasEmpty = r.bufferedRandomBlockPos.isEmpty();
+        r.bufferedRandomBlockLevels.add(level);
+        r.bufferedRandomBlockPos.add(p);
+        r.bufferedRandomBlockStates.add(state);
+        if (wasEmpty) {
+            engine.pendingLevelWrites.add(r);
+        }
+        return true;
+    }
+
+    /** Phiên bản không cấp phát lambda cho randomTick của fluid mod. */
+    public static boolean tryBufferRandomFluid(Level level, BlockPos pos, FluidState state) {
+        if (!RegionEngine.isRegionWorker()) {
+            return false;
+        }
+        Region r = RegionEngine.currentWorkerRegion();
+        RegionEngine engine = RegionEngine.currentWorkerEngine();
+        if (r == null || engine == null) {
+            return false;
+        }
+        BlockPos p = pos.immutable();
+        if (r.entitySharded) {
+            synchronized (r.bufferedRandomFluidPos) {
+                boolean wasEmpty = r.bufferedRandomFluidPos.isEmpty();
+                r.bufferedRandomFluidLevels.add(level);
+                r.bufferedRandomFluidPos.add(p);
+                r.bufferedRandomFluidStates.add(state);
+                if (wasEmpty) {
+                    engine.pendingLevelWrites.add(r);
+                }
+            }
+            return true;
+        }
+        boolean wasEmpty = r.bufferedRandomFluidPos.isEmpty();
+        r.bufferedRandomFluidLevels.add(level);
+        r.bufferedRandomFluidPos.add(p);
+        r.bufferedRandomFluidStates.add(state);
+        if (wasEmpty) {
+            engine.pendingLevelWrites.add(r);
+        }
+        return true;
+    }
+
+    /** Phiên bản không cấp phát lambda cho ServerLevel.blockEvent(). */
+    public static boolean tryBufferBlockEvent(ServerLevel level, BlockPos pos, Block block, int eventId, int eventParam) {
+        if (!RegionEngine.isRegionWorker()) {
+            return false;
+        }
+        Region r = RegionEngine.currentWorkerRegion();
+        RegionEngine engine = RegionEngine.currentWorkerEngine();
+        if (r == null || engine == null) {
+            return false;
+        }
+        BlockPos p = pos.immutable();
+        if (r.entitySharded) {
+            synchronized (r.bufferedBlockEventPos) {
+                boolean wasEmpty = r.bufferedBlockEventPos.isEmpty();
+                r.bufferedBlockEventLevels.add(level);
+                r.bufferedBlockEventPos.add(p);
+                r.bufferedBlockEventBlocks.add(block);
+                r.bufferedBlockEventIds.add(eventId);
+                r.bufferedBlockEventParams.add(eventParam);
+                if (wasEmpty) {
+                    engine.pendingLevelWrites.add(r);
+                }
+            }
+            return true;
+        }
+        boolean wasEmpty = r.bufferedBlockEventPos.isEmpty();
+        r.bufferedBlockEventLevels.add(level);
+        r.bufferedBlockEventPos.add(p);
+        r.bufferedBlockEventBlocks.add(block);
+        r.bufferedBlockEventIds.add(eventId);
+        r.bufferedBlockEventParams.add(eventParam);
+        if (wasEmpty) {
+            engine.pendingLevelWrites.add(r);
+        }
+        return true;
+    }
+
+    /** Chỉ gọi trên Main, ngay sau barrier. */
     @SuppressWarnings({"unchecked", "rawtypes"})
     public static void flush(RegionEngine engine) {
+        if (engine.pendingLevelWrites.isEmpty()) {
+            return;
+        }
         ArrayList<Region> pending = PENDING_BUF.get();
         pending.clear();
-        for (Region r : engine.table.values()) {
-            if (!r.levelWrites.isEmpty() || !r.bufferedTickItems.isEmpty()) {
-                pending.add(r);
-            }
-        }
+        pending.addAll(engine.pendingLevelWrites);
+        engine.pendingLevelWrites.clear();
         if (pending.isEmpty()) {
             return;
         }
@@ -69,13 +200,16 @@ public final class LevelWriteBuffer {
         engine.resetActing();
         for (int i = 0; i < pending.size(); i++) {
             Region r = pending.get(i);
-            Runnable t;
-            while ((t = r.levelWrites.poll()) != null) {
-                try {
-                    t.run();
-                } catch (Throwable ex) {
-                    engine.metrics.taskFailed.increment();
-                    LOGGER.error("[MT_Region] levelWrite lỗi (region {})", r.id, ex);
+            var writes = r.levelWritesOrNull();
+            if (writes != null) {
+                Runnable t;
+                while ((t = writes.poll()) != null) {
+                    try {
+                        t.run();
+                    } catch (Throwable ex) {
+                        engine.metrics.taskFailed.increment();
+                        LOGGER.error("[MT_Region] levelWrite lỗi (region {})", r.id, ex);
+                    }
                 }
             }
             int n = r.bufferedTickItems.size();
@@ -90,6 +224,64 @@ public final class LevelWriteBuffer {
                 }
                 r.bufferedTickLists.clear();
                 r.bufferedTickItems.clear();
+            }
+            int rb = r.bufferedRandomBlockPos.size();
+            if (rb > 0) {
+                for (int j = 0; j < rb; j++) {
+                    try {
+                        ServerLevel lv = r.bufferedRandomBlockLevels.get(j);
+                        BlockPos p = r.bufferedRandomBlockPos.get(j);
+                        BlockState st = r.bufferedRandomBlockStates.get(j);
+                        if (lv.getBlockState(p) == st) {
+                            st.randomTick(lv, p, lv.random);
+                        }
+                    } catch (Throwable ex) {
+                        engine.metrics.taskFailed.increment();
+                        LOGGER.error("[MT_Region] bufferedRandomBlock lỗi (region {})", r.id, ex);
+                    }
+                }
+                r.bufferedRandomBlockLevels.clear();
+                r.bufferedRandomBlockPos.clear();
+                r.bufferedRandomBlockStates.clear();
+            }
+            int rf = r.bufferedRandomFluidPos.size();
+            if (rf > 0) {
+                for (int j = 0; j < rf; j++) {
+                    try {
+                        Level lv = r.bufferedRandomFluidLevels.get(j);
+                        BlockPos p = r.bufferedRandomFluidPos.get(j);
+                        FluidState fs = r.bufferedRandomFluidStates.get(j);
+                        if (lv.getFluidState(p) == fs) {
+                            fs.randomTick(lv, p, lv.random);
+                        }
+                    } catch (Throwable ex) {
+                        engine.metrics.taskFailed.increment();
+                        LOGGER.error("[MT_Region] bufferedRandomFluid lỗi (region {})", r.id, ex);
+                    }
+                }
+                r.bufferedRandomFluidLevels.clear();
+                r.bufferedRandomFluidPos.clear();
+                r.bufferedRandomFluidStates.clear();
+            }
+            int be = r.bufferedBlockEventPos.size();
+            if (be > 0) {
+                for (int j = 0; j < be; j++) {
+                    try {
+                        r.bufferedBlockEventLevels.get(j).blockEvent(
+                                r.bufferedBlockEventPos.get(j),
+                                r.bufferedBlockEventBlocks.get(j),
+                                r.bufferedBlockEventIds.getInt(j),
+                                r.bufferedBlockEventParams.getInt(j));
+                    } catch (Throwable ex) {
+                        engine.metrics.taskFailed.increment();
+                        LOGGER.error("[MT_Region] bufferedBlockEvent lỗi (region {})", r.id, ex);
+                    }
+                }
+                r.bufferedBlockEventLevels.clear();
+                r.bufferedBlockEventPos.clear();
+                r.bufferedBlockEventBlocks.clear();
+                r.bufferedBlockEventIds.clear();
+                r.bufferedBlockEventParams.clear();
             }
         }
         pending.clear();

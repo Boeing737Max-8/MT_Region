@@ -105,8 +105,8 @@ public final class RegionGate {
     }
 
     /** Giữ chữ ký cũ: chunkKey phải trùng task.chunkKey(). */
-    public void post(long chunkKey, Handoff task) {
-        engine.send(task);
+    public boolean post(long chunkKey, Handoff task) {
+        return engine.send(task);
     }
 
     /** Gợi ý gộp khi worker hiện tại chạm tới một chunk ngoài region. */

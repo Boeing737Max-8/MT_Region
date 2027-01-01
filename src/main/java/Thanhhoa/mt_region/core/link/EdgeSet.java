@@ -5,13 +5,14 @@ import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
 import it.unimi.dsi.fastutil.objects.ObjectArrayList;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 
 /**
  * Tập cạnh liên kết (NEAR / FAR) lưu theo region/chunk (Mục 4.4.2 & 13.2).
- * Chỉ thread chủ được phép đọc/ghi trực tiếp.
+ * Chỉ thread chủ được phép đọc/ghi trực tiếp. Cấp phát lười để region lẻ (0 cạnh) không tốn RAM.
  */
 public final class EdgeSet {
     public static final long NEAR_IDLE_TICKS = 40L;
@@ -50,10 +51,18 @@ public final class EdgeSet {
         }
     }
 
-    private final List<Edge> edges = new ArrayList<>();
-    private final Long2ObjectOpenHashMap<ObjectArrayList<Edge>> adj = new Long2ObjectOpenHashMap<>();
+    private List<Edge> edges;
+    private Long2ObjectOpenHashMap<ObjectArrayList<Edge>> adj;
+
+    private void ensureInit() {
+        if (edges == null) {
+            edges = new ArrayList<>(2);
+            adj = new Long2ObjectOpenHashMap<>(2);
+        }
+    }
 
     private void index(Edge e) {
+        ensureInit();
         adj.computeIfAbsent(e.chunkA, k -> new ObjectArrayList<>()).add(e);
         if (e.chunkB != e.chunkA) {
             adj.computeIfAbsent(e.chunkB, k -> new ObjectArrayList<>()).add(e);
@@ -61,6 +70,9 @@ public final class EdgeSet {
     }
 
     private void drop(long ck, Edge e) {
+        if (adj == null) {
+            return;
+        }
         ObjectArrayList<Edge> l = adj.get(ck);
         if (l == null) {
             return;
@@ -79,6 +91,9 @@ public final class EdgeSet {
     }
 
     private Edge find(long a, long b, EdgeLevel lvl, Object own) {
+        if (adj == null) {
+            return null;
+        }
         ObjectArrayList<Edge> l = adj.get(Math.min(a, b));
         if (l == null) {
             return null;
@@ -98,6 +113,7 @@ public final class EdgeSet {
             e.lastActiveTick = nowTick;
             return;
         }
+        ensureInit();
         e = new Edge(chunkA, chunkB, level, nowTick, owner);
         edges.add(e);
         index(e);
@@ -114,6 +130,9 @@ public final class EdgeSet {
     }
 
     public void removeAllTouching(long chunkKey) {
+        if (adj == null || edges == null) {
+            return;
+        }
         ObjectArrayList<Edge> l = adj.get(chunkKey);
         if (l == null) {
             return; // phần lớn chunk unload không có cạnh nào: thoát ngay O(1)
@@ -125,10 +144,14 @@ public final class EdgeSet {
     }
 
     public List<Edge> all() {
-        return edges;
+        return edges == null ? Collections.emptyList() : edges;
     }
 
     public void absorbFrom(EdgeSet other) {
+        if (other.edges == null || other.edges.isEmpty()) {
+            return;
+        }
+        ensureInit();
         for (Edge e : other.edges) {
             index(e);
         }
@@ -138,10 +161,13 @@ public final class EdgeSet {
     }
 
     public int size() {
-        return edges.size();
+        return edges == null ? 0 : edges.size();
     }
 
     public int nearCount() {
+        if (edges == null) {
+            return 0;
+        }
         int c = 0;
         for (Edge e : edges) {
             if (e.level == EdgeLevel.NEAR) {
@@ -152,6 +178,9 @@ public final class EdgeSet {
     }
 
     public int farCount() {
+        if (edges == null) {
+            return 0;
+        }
         int c = 0;
         for (Edge e : edges) {
             if (e.level == EdgeLevel.FAR) {
@@ -162,11 +191,15 @@ public final class EdgeSet {
     }
 
     public void adopt(Edge e) {
+        ensureInit();
         edges.add(e);
         index(e);
     }
 
     public void touchIfPresent(long a, long b, long nowTick) {
+        if (adj == null) {
+            return;
+        }
         long min = Math.min(a, b);
         long max = Math.max(a, b);
         ObjectArrayList<Edge> l = adj.get(min);
@@ -182,6 +215,9 @@ public final class EdgeSet {
     }
 
     public void touchWithin(LongOpenHashSet footprint, long nowTick) {
+        if (edges == null) {
+            return;
+        }
         for (Edge e : edges) {
             if (footprint.contains(e.chunkA) && footprint.contains(e.chunkB)) {
                 e.lastActiveTick = nowTick;
@@ -191,6 +227,9 @@ public final class EdgeSet {
 
     /** Phiên bản không cấp phát Set khi footprint nhỏ (piston/explosion). */
     public void touchWithin(long[] footprintChunks, long nowTick) {
+        if (edges == null || edges.isEmpty()) {
+            return;
+        }
         int len = footprintChunks.length;
         if (len <= 16) {
             for (int i = 0; i < edges.size(); i++) {
@@ -214,6 +253,9 @@ public final class EdgeSet {
     }
 
     public int expireNear(long nowTick, List<Edge> expiredOut) {
+        if (edges == null || edges.isEmpty()) {
+            return 0;
+        }
         int count = 0;
         Iterator<Edge> it = edges.iterator();
         while (it.hasNext()) {

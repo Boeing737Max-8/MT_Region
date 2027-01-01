@@ -14,6 +14,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Khai báo multiblock của một mod bằng tên, không cần dependency lúc compile.
@@ -22,9 +23,13 @@ import java.util.Set;
 public final class DeclaredAdapter implements MultiblockAdapter {
     private static final Logger LOGGER = LogUtils.getLogger();
 
+    private static final String SENTINEL_NONE = "\0NONE";
+    private static final String SENTINEL_ALONE = "\0ALONE";
+
     private final String modId;
     private final Map<String, String> members = new HashMap<>();
     private final Set<String> alone = new HashSet<>();
+    private final ConcurrentHashMap<Class<?>, String> classCache = new ConcurrentHashMap<>();
     private String positions;
     private String formed;
     private volatile boolean warned;
@@ -68,17 +73,37 @@ public final class DeclaredAdapter implements MultiblockAdapter {
     }
 
     @Override
+    public String modId() {
+        return modId;
+    }
+
+    @Override
     public Object groupOf(BlockEntity be) {
-        for (Class<?> c = be.getClass(); c != null; c = c.getSuperclass()) {
-            if (alone.contains(c.getName())) {
-                return be;
+        Class<?> cls = be.getClass();
+        String cached = classCache.get(cls);
+        if (cached == null) {
+            cached = SENTINEL_NONE;
+            for (Class<?> c = cls; c != null && c != BlockEntity.class && c != Object.class; c = c.getSuperclass()) {
+                String name = c.getName();
+                if (alone.contains(name)) {
+                    cached = SENTINEL_ALONE;
+                    break;
+                }
+                String path = members.get(name);
+                if (path != null) {
+                    cached = path;
+                    break;
+                }
             }
-            String path = members.get(c.getName());
-            if (path != null) {
-                return read(be, path);
-            }
+            classCache.put(cls, cached);
         }
-        return null;
+        if (cached == SENTINEL_NONE) {
+            return null;
+        }
+        if (cached == SENTINEL_ALONE) {
+            return be;
+        }
+        return read(be, cached);
     }
 
     @Override

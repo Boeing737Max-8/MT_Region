@@ -3,6 +3,8 @@ package Thanhhoa.mt_region.mixin;
 import Thanhhoa.mt_region.core.gate.RegionGateProvider;
 import Thanhhoa.mt_region.core.region.ChunkIndex;
 import Thanhhoa.mt_region.core.region.RegionEngine;
+import net.minecraft.server.level.ChunkHolder;
+import net.minecraft.server.level.ChunkMap;
 import net.minecraft.server.level.ServerChunkCache;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
@@ -26,6 +28,10 @@ public abstract class ServerChunkCacheMixin {
     @Final
     private ServerLevel level;
 
+    @Shadow
+    @Final
+    public ChunkMap chunkMap;
+
     @Inject(method = "getChunkNow", at = @At("HEAD"), cancellable = true)
     private void mt_region$getChunkNow(int chunkX, int chunkZ, CallbackInfoReturnable<LevelChunk> cir) {
         if (!RegionEngine.isRegionWorker() || !(this.level instanceof RegionGateProvider provider)) {
@@ -48,9 +54,23 @@ public abstract class ServerChunkCacheMixin {
         if (gate == null) {
             return;
         }
-        ChunkIndex.ChunkEntry entry = gate.engine().chunkIndex.getEntry(ChunkPos.asLong(chunkX, chunkZ));
+        long ck = ChunkPos.asLong(chunkX, chunkZ);
+        ChunkIndex.ChunkEntry entry = gate.engine().chunkIndex.getEntry(ck);
+        if (entry != null && entry.chunk != null) {
+            cir.setReturnValue(entry.chunk);
+            return;
+        }
+        // Fallback lock-free đọc chunk trung gian (vd: ProtoChunk EMPTY/FEATURES) từ visibleChunkMap của ChunkMap.
+        ChunkHolder holder = this.chunkMap.getVisibleChunkIfPresent(ck);
+        if (holder != null) {
+            ChunkAccess access = holder.getChunkIfPresentUnchecked(requiredStatus);
+            if (access != null) {
+                cir.setReturnValue(access);
+                return;
+            }
+        }
         // Không bao giờ fallback về vanilla blocking trên thread region (tránh deadlock Main <-> Region).
-        cir.setReturnValue(entry != null ? entry.chunk : null);
+        cir.setReturnValue(null);
     }
 
     @Inject(method = "hasChunk", at = @At("HEAD"), cancellable = true)

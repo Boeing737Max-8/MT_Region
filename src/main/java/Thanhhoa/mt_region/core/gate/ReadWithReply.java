@@ -47,6 +47,7 @@ public final class ReadWithReply {
             onReply.accept(result);
             return true;
         }
+        int nextHop = gate.engine().currentHop() + 1;
         return gate.post(new Handoff() {
             @Override
             public long chunkKey() {
@@ -54,12 +55,33 @@ public final class ReadWithReply {
             }
 
             @Override
+            public boolean inStage() {
+                return true;
+            }
+
+            @Override
+            public int hop() {
+                return nextHop;
+            }
+
+            @Override
             public void run(Region targetOwner) {
                 T result = reader.apply(targetOwner);
+                int replyHop = gate.engine().currentHop() + 1;
                 gate.post(new Handoff() {
                     @Override
                     public long chunkKey() {
                         return replyChunk;
+                    }
+
+                    @Override
+                    public boolean inStage() {
+                        return true;
+                    }
+
+                    @Override
+                    public int hop() {
+                        return replyHop;
                     }
 
                     @Override

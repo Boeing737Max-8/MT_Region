@@ -142,7 +142,7 @@ public final class RegionNeighborUpdater implements NeighborUpdater {
         }
         long targetChunk = ChunkPos.asLong(target);
         long sourceChunk = ChunkPos.asLong(source);
-        gate.postWithHint(sourceChunk, targetChunk, new Handoff() {
+        boolean sent = gate.postWithHint(sourceChunk, targetChunk, new Handoff() {
             @Override
             public long chunkKey() {
                 return targetChunk;
@@ -155,6 +155,9 @@ public final class RegionNeighborUpdater implements NeighborUpdater {
                 delegate().neighborChanged(target, sourceState.getBlock(), source);
             }
         });
+        if (!sent) {
+            gate.engine().pendingNeighbor.decrementAndGet();
+        }
     }
 
     private void routeShapeUpdate(BlockPos target, BlockPos source, Direction dir, int flags, int recursionLeft, int hop) {
@@ -169,7 +172,7 @@ public final class RegionNeighborUpdater implements NeighborUpdater {
         }
         long targetChunk = ChunkPos.asLong(target);
         long sourceChunk = ChunkPos.asLong(source);
-        gate.postWithHint(sourceChunk, targetChunk, new Handoff() {
+        boolean sent = gate.postWithHint(sourceChunk, targetChunk, new Handoff() {
             @Override
             public long chunkKey() {
                 return targetChunk;
@@ -182,5 +185,8 @@ public final class RegionNeighborUpdater implements NeighborUpdater {
                 delegate().shapeUpdate(dir, neighborState, target, source, flags, recursionLeft);
             }
         });
+        if (!sent) {
+            gate.engine().pendingNeighbor.decrementAndGet();
+        }
     }
 }

@@ -4,26 +4,37 @@ import Thanhhoa.mt_region.core.gate.Handoff;
 import Thanhhoa.mt_region.core.link.EdgeSet;
 import it.unimi.dsi.fastutil.ints.Int2LongMap;
 import it.unimi.dsi.fastutil.ints.Int2LongOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import it.unimi.dsi.fastutil.longs.LongArrayList;
 import it.unimi.dsi.fastutil.longs.LongOpenHashSet;
+import net.minecraft.core.BlockPos;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.entity.Entity;
+import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.TickingBlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.material.FluidState;
 import net.minecraft.world.ticks.LevelTicks;
 import net.minecraft.world.ticks.ScheduledTick;
 
 import java.util.ArrayList;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * Một region: tập chunk cộng tập cạnh. Dữ liệu nội bộ chỉ chủ chạm vào; biên là inbox, gate, pendingForward.
+ * Một region: tập chunk cộng tập cạnh. Dữ liệu nội bộ chỉ chủ chạm vào; biên là
+ * inbox, gate, pendingForward.
  */
 public final class Region {
     /**
      * Sentinel đặt vào pendingForward khi region đang tự đóng (tách hoặc rỗng).
-     * requestLink thấy sentinel thì không lấy region này làm loser, tránh rò gate (lỗi L4).
+     * requestLink thấy sentinel thì không lấy region này làm loser, tránh rò gate
+     * (lỗi L4).
      */
     public static final Region RETIRING = new Region(Long.MAX_VALUE, 0L);
 
@@ -42,24 +53,63 @@ public final class Region {
     public final ConcurrentLinkedQueue<Handoff> inbox = new ConcurrentLinkedQueue<>();
 
     /**
-     * Buffer cho các ghi vào cấu trúc CẤP LEVEL (blockEvents, LevelTicks...) phát sinh khi worker của region này chạy.
-     * Worker chỉ add vào đây; Main áp vào cấu trúc thật sau barrier (xem LevelWriteBuffer.flush).
+     * Buffer cho các ghi vào cấu trúc CẤP LEVEL (blockEvents, LevelTicks...) phát
+     * sinh khi worker của region này chạy. Cấp phát lười để region không có ghi cấp level
+     * không tốn ConcurrentLinkedQueue + Node.
      */
-    public final ConcurrentLinkedQueue<Runnable> levelWrites = new ConcurrentLinkedQueue<>();
-    /** Buffer phẳng cho LevelTicks.schedule() trên worker: tránh cấp phát lambda cho từng ScheduledTick. */
+    private volatile ConcurrentLinkedQueue<Runnable> levelWrites;
+
+    public ConcurrentLinkedQueue<Runnable> levelWrites() {
+        ConcurrentLinkedQueue<Runnable> q = levelWrites;
+        if (q != null) {
+            return q;
+        }
+        synchronized (this) {
+            q = levelWrites;
+            if (q == null) {
+                q = new ConcurrentLinkedQueue<>();
+                levelWrites = q;
+            }
+            return q;
+        }
+    }
+
+    public ConcurrentLinkedQueue<Runnable> levelWritesOrNull() {
+        return levelWrites;
+    }
+    /**
+     * Buffer phẳng cho LevelTicks.schedule() trên worker: tránh cấp phát lambda cho
+     * từng ScheduledTick.
+     */
     public final ArrayList<LevelTicks<?>> bufferedTickLists = new ArrayList<>();
     public final ArrayList<ScheduledTick<?>> bufferedTickItems = new ArrayList<>();
+    /** Buffer phẳng cho mod randomTick block/fluid trên worker: tránh cấp phát lambda mỗi block. */
+    public final ArrayList<ServerLevel> bufferedRandomBlockLevels = new ArrayList<>();
+    public final ArrayList<BlockPos> bufferedRandomBlockPos = new ArrayList<>();
+    public final ArrayList<BlockState> bufferedRandomBlockStates = new ArrayList<>();
+    public final ArrayList<Level> bufferedRandomFluidLevels = new ArrayList<>();
+    public final ArrayList<BlockPos> bufferedRandomFluidPos = new ArrayList<>();
+    public final ArrayList<FluidState> bufferedRandomFluidStates = new ArrayList<>();
+    /** Buffer phẳng cho ServerLevel.blockEvent trên worker: tránh cấp phát lambda mỗi block event. */
+    public final ArrayList<ServerLevel> bufferedBlockEventLevels = new ArrayList<>();
+    public final ArrayList<BlockPos> bufferedBlockEventPos = new ArrayList<>();
+    public final ArrayList<Block> bufferedBlockEventBlocks = new ArrayList<>();
+    public final it.unimi.dsi.fastutil.ints.IntArrayList bufferedBlockEventIds = new it.unimi.dsi.fastutil.ints.IntArrayList();
+    public final it.unimi.dsi.fastutil.ints.IntArrayList bufferedBlockEventParams = new it.unimi.dsi.fastutil.ints.IntArrayList();
 
-    // ---- hàng đợi tick theo pha: Main xếp vào (chỉ khi barrier chưa chạy), worker của region tự chạy rồi xóa ----
-    // Ghi bởi Main trước barrier, đọc/xóa bởi worker trong barrier, Main đọc lại sau barrier: có happens-before
+    // ---- hàng đợi tick theo pha: Main xếp vào (chỉ khi barrier chưa chạy), worker
+    // của region tự chạy rồi xóa ----
+    // Ghi bởi Main trước barrier, đọc/xóa bởi worker trong barrier, Main đọc lại
+    // sau barrier: có happens-before
     // qua submit/Future.get của executor nên không cần khóa.
-    // Scheduled block/fluid tick là loại duy nhất còn dùng Runnable (mỗi tick mang pos + block/fluid riêng);
+    // Scheduled block/fluid tick là loại duy nhất còn dùng Runnable (mỗi tick mang
+    // pos + block/fluid riêng);
     // entity / block entity / random tick dùng các hàng đợi phẳng bên dưới.
     private final ArrayList<Runnable> scheduledWork = new ArrayList<>();
 
     // Hàng đợi phẳng không cấp phát lambda cho entity / block entity / random tick
     public final ArrayList<Entity> entityTickQueue = new ArrayList<>();
-    public final LongArrayList entityTickChunks = new LongArrayList();
+    public final LongArrayList entityTickChunks = new LongArrayList(0);
     /** Chunk đang mượn trong phase multiblock; null ngoài phase. */
     volatile it.unimi.dsi.fastutil.longs.LongSet borrowed;
 
@@ -71,17 +121,51 @@ public final class Region {
     public final ArrayList<TickingBlockEntity> blockEntityTickQueue = new ArrayList<>();
     public final ArrayList<LevelChunk> randomTickQueue = new ArrayList<>();
     public int randomTickSpeed;
-    /** Dấu của stage gần nhất đã gom region này (chỉ Main đọc/ghi) để không thêm trùng vào batch. */
+    /**
+     * Dấu của stage gần nhất đã gom region này (chỉ Main đọc/ghi) để không thêm
+     * trùng vào batch.
+     */
     public int stageEpoch;
-    /** Điểm khối lượng việc, tính một lần trước khi sắp xếp batch (tránh tính lại trong mỗi lần so sánh). */
+    /**
+     * Dấu của stage mà region này đã chạy phần pha tick (tránh chạy lại phase khi
+     * đánh thức trong stage).
+     */
+    public int stagePhaseEpoch;
+    /**
+     * Trạng thái thực thi trong stage: 0 = IDLE, 1 = QUEUED_OR_RUNNING, 2 = RERUN.
+     */
+    public final AtomicInteger stageExecState = new AtomicInteger(0);
+    /**
+     * EMA thời gian thực thi (ns) ở các barrier trước, dùng để xếp region nặng chạy
+     * trước.
+     */
+    public volatile long emaWorkNanos;
+    /**
+     * Tổng thời gian thực thi (ns) cộng dồn cho cửa sổ F3 (đọc & reset trên Main).
+     */
+    public volatile long windowWorkNanos;
+    /**
+     * Điểm khối lượng việc, tính một lần trước khi sắp xếp batch (tránh tính lại
+     * trong mỗi lần so sánh).
+     */
     public int workScore;
-    /** Bit pha đã nằm trong tập chờ của engine (chỉ Main ghi), để không băm lại vào tập đó cho từng entity. */
+    /**
+     * Bit pha đã nằm trong tập chờ của engine (chỉ Main ghi), để không băm lại vào
+     * tập đó cho từng entity.
+     */
     public int phaseMask;
 
-    // ---- bảng đệm chéo biên (cấp phát lười, chỉ region có tin chéo biên mới tốn RAM) ----
-    /** Tin gửi đi: chỉ worker đang chạy region này ghi trong barrier, Main đọc rồi xóa ở exchangeBorders. */
+    // ---- bảng đệm chéo biên (cấp phát lười, chỉ region có tin chéo biên mới tốn
+    // RAM) ----
+    /**
+     * Tin gửi đi: chỉ worker đang chạy region này ghi trong barrier, Main đọc rồi
+     * xóa ở exchangeBorders.
+     */
     private BorderBuffer borderOut;
-    /** Tin nhận: chỉ Main ghi giữa các barrier (exchange/settle), chỉ worker của region này đọc trong barrier. */
+    /**
+     * Tin nhận: chỉ Main ghi giữa các barrier (exchange/settle), chỉ worker của
+     * region này đọc trong barrier.
+     */
     private BorderBuffer borderIn;
 
     public BorderBuffer borderOut() {
@@ -110,47 +194,121 @@ public final class Region {
         return borderIn;
     }
 
-    /** Hàng đợi scheduled block/fluid tick của pha {@link RegionEngine#PHASE_SCHEDULED}. */
+    /**
+     * Cập nhật EMA thời gian chạy của region (chỉ worker đang giữ region gọi, không
+     * cần lock).
+     */
+    public void recordWorkNanos(long nanos) {
+        long prev = emaWorkNanos;
+        emaWorkNanos = (prev == 0L) ? nanos : ((prev * 3L + nanos) >>> 2);
+        windowWorkNanos += nanos;
+    }
+
+    /**
+     * Ước lượng khối lượng việc (kết hợp hàng đợi tick hiện tại + lịch sử EMA) để
+     * chia task đều hơn.
+     */
+    int pendingWeight() {
+        BorderBuffer in = borderInOrNull();
+        int queueWeight = (entityTickQueue.size() << 3)
+                + (blockEntityTickQueue.size() << 2)
+                + scheduledWork.size()
+                + randomTickQueue.size()
+                + (in == null ? 0 : in.size())
+                + inbox.size()
+                + dirty.size();
+        int historyWeight = (int) Math.min(1_000_000L, emaWorkNanos >>> 14);
+        return queueWeight + historyWeight;
+    }
+
+    /**
+     * Hàng đợi scheduled block/fluid tick của pha
+     * {@link RegionEngine#PHASE_SCHEDULED}.
+     */
     public ArrayList<Runnable> scheduledWork() {
         return scheduledWork;
     }
 
+    /** Mục đang vận chuyển xuyên biên (chỉ worker/chủ region chạm vào). */
+    public record InTransitItem(long chunkKey, ItemStack stack) {
+    }
+
+    private static final AtomicLong NEXT_TRANSIT_ID = new AtomicLong(1L);
+    public Long2ObjectOpenHashMap<InTransitItem> inTransit;
+
+    public long putInTransit(long chunkKey, ItemStack stack) {
+        long id = NEXT_TRANSIT_ID.getAndIncrement();
+        Long2ObjectOpenHashMap<InTransitItem> map = inTransit;
+        if (map == null) {
+            map = new Long2ObjectOpenHashMap<>(2);
+            inTransit = map;
+        }
+        map.put(id, new InTransitItem(chunkKey, stack == null ? null : stack.copy()));
+        return id;
+    }
+
+    public InTransitItem removeInTransit(long id) {
+        Long2ObjectOpenHashMap<InTransitItem> map = inTransit;
+        return map == null ? null : map.remove(id);
+    }
+
+    public boolean hasInTransit() {
+        Long2ObjectOpenHashMap<InTransitItem> map = inTransit;
+        return map != null && !map.isEmpty();
+    }
+
     // ---- dữ liệu chỉ chủ chạm vào ----
-    public final LongOpenHashSet chunks = new LongOpenHashSet();
+    public final LongOpenHashSet chunks = new LongOpenHashSet(2);
     public EdgeSet edges = new EdgeSet();
-    /** Vị trí block (BlockPos.asLong) cần kích lại neighborChanged (DIRTY, mục 6.1). */
-    public final LongOpenHashSet dirty = new LongOpenHashSet();
+    /**
+     * Vị trí block (BlockPos.asLong) cần kích lại neighborChanged (DIRTY, mục 6.1).
+     */
+    public final LongOpenHashSet dirty = new LongOpenHashSet(4);
     /** Overlay lưu BlockState cũ (tick N-1) cho chế độ Halo multi-thread. */
     public final GhostOverlay ghostOverlay = new GhostOverlay();
-    /** Bảng theo dõi entityId -> chunkKey đang thuộc region này (chỉ chủ chạm vào). */
-    public final Int2LongOpenHashMap entityChunks = new Int2LongOpenHashMap();
-    /** Cạnh vừa đổi (hết hạn, gỡ, unload): cần kiểm tra đứt thành phần ở endOfTick. */
+    /**
+     * Bảng theo dõi entityId -> chunkKey đang thuộc region này (chỉ chủ chạm vào).
+     */
+    public final Int2LongOpenHashMap entityChunks = new Int2LongOpenHashMap(4);
+    /**
+     * Cạnh vừa đổi (hết hạn, gỡ, unload): cần kiểm tra đứt thành phần ở endOfTick.
+     */
     public boolean splitCheck;
-    /** Thời điểm tick tiếp theo Driver cần gọi endOfTick cho region này (bánh xe lịch). */
+    /**
+     * Thời điểm tick tiếp theo Driver cần gọi endOfTick cho region này (bánh xe
+     * lịch).
+     */
     public long wakeAt;
     /** Tick gần nhất có bất kỳ block/neighbor/atomic update nào trong region. */
     public volatile long lastUpdateTick;
 
     /**
-     * true khi region này đang cross-link với region khác (do vượt trần MAX_NEAR_CHUNKS hoặc splitIntoTwoRegions).
+     * true khi region này đang cross-link với region khác (do vượt trần
+     * MAX_NEAR_CHUNKS hoặc splitIntoTwoRegions).
      * Giao tiếp tại biên cross-link đi qua inbox (chấp nhận trễ 1 tick).
      */
     public volatile boolean crossLinked;
     /**
-     * Tập chunkKey biên cross-link: giao tiếp tại các chunk này phải đi qua inbox thay vì inline.
-     * Chỉ chủ chạm vào (endOfTick, splitIntoTwoRegions); đọc từ gate phải qua inbox nên thread-safe.
+     * Tập chunkKey biên cross-link: giao tiếp tại các chunk này phải đi qua inbox
+     * thay vì inline.
+     * Chỉ chủ chạm vào (endOfTick, splitIntoTwoRegions); đọc từ gate phải qua inbox
+     * nên thread-safe.
      */
-    public final java.util.Set<Long> bridgeChunks = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    public final ConcurrentLongSet bridgeChunks = new ConcurrentLongSet();
     /**
      * Tập chunkKey trong region đang có {@link ChunkInbox} khác rỗng chờ drain.
      */
-    public final java.util.Set<Long> pendingChunkInboxes = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    public final ConcurrentLongSet pendingChunkInboxes = new ConcurrentLongSet();
 
     /**
-     * Số chunk đã cam kết thuộc region này, gồm cả chunk của batch đang bay tới (cộng lúc activate).
-     * Dùng kiểm trần lúc activate, vì lúc requestLink các yêu cầu đang chờ chưa vào chunks.size().
+     * Số chunk đã cam kết thuộc region này, gồm cả chunk của batch đang bay tới
+     * (cộng lúc activate).
+     * Dùng kiểm trần lúc activate, vì lúc requestLink các yêu cầu đang chờ chưa vào
+     * chunks.size().
      */
     public int committed;
+    /** Số AbsorbBatch đã gửi vào region này nhưng chưa áp cấu trúc. */
+    final AtomicInteger pendingAbsorb = new AtomicInteger(0);
     /** Trần nhỏ nhất trong các yêu cầu gộp đang chờ (FAR 256, NEAR 4096). */
     public final AtomicInteger mergeCap = new AtomicInteger(Integer.MAX_VALUE);
 
@@ -164,15 +322,43 @@ public final class Region {
         this.entityChunks.defaultReturnValue(Long.MIN_VALUE);
     }
 
+    /**
+     * Cờ bật khi region đang chẻ entity hotspot qua nhiều worker (chỉ đồng bộ khi
+     * true, bình thường lock-free).
+     */
+    public volatile boolean entitySharded;
+
     public void trackEntity(int entityId, long chunkKey) {
+        if (entitySharded) {
+            synchronized (entityChunks) {
+                entityChunks.put(entityId, chunkKey);
+            }
+            return;
+        }
         entityChunks.put(entityId, chunkKey);
     }
 
     public void untrackEntity(int entityId) {
+        if (entitySharded) {
+            synchronized (entityChunks) {
+                entityChunks.remove(entityId);
+            }
+            return;
+        }
         entityChunks.remove(entityId);
     }
 
     public void untrackEntitiesInChunk(long chunkKey) {
+        if (entitySharded) {
+            synchronized (entityChunks) {
+                untrackEntitiesInChunkUnsafe(chunkKey);
+            }
+            return;
+        }
+        untrackEntitiesInChunkUnsafe(chunkKey);
+    }
+
+    private void untrackEntitiesInChunkUnsafe(long chunkKey) {
         if (entityChunks.isEmpty()) {
             return;
         }
@@ -215,10 +401,17 @@ public final class Region {
 
     /**
      * Tự đóng không qua gộp (tách hoặc rỗng): đặt sentinel rồi đóng gate.
-     * Sentinel đặt trước để requestLink không kịp gắn pendingForward vào region sắp chết.
+     * Sentinel đặt trước để requestLink không kịp gắn pendingForward vào region sắp
+     * chết.
      * Thất bại thì hoàn tác sentinel.
      */
     public boolean tryRetire() {
+        if (pendingAbsorb.get() > 0) {
+            // Còn batch gộp chưa áp: chunk của nó đã trỏ vào region này nhưng chưa có trong
+            // chunks.
+            // Đóng lúc này làm send() gửi lại batch vào chính region chết, lặp vô hạn.
+            return false;
+        }
         if (!pendingForward.compareAndSet(null, RETIRING)) {
             return false;
         }
@@ -229,22 +422,42 @@ public final class Region {
         return false;
     }
 
-    /** Giải phóng toàn bộ tham chiếu nội bộ khi region đã DEAD để tránh giữ Entity/Chunk/BlockState. */
+    /**
+     * Giải phóng toàn bộ tham chiếu nội bộ khi region đã DEAD để tránh giữ
+     * Entity/Chunk/BlockState.
+     */
     public void releaseOnDead() {
         scheduledWork.clear();
+        scheduledWork.trimToSize();
         entityTickQueue.clear();
+        entityTickQueue.trimToSize();
         entityTickChunks.clear();
+        entityTickChunks.trim();
         blockEntityTickQueue.clear();
+        blockEntityTickQueue.trimToSize();
         randomTickQueue.clear();
+        randomTickQueue.trimToSize();
         bufferedTickLists.clear();
+        bufferedTickLists.trimToSize();
         bufferedTickItems.clear();
-        levelWrites.clear();
+        bufferedTickItems.trimToSize();
+        if (levelWrites != null) {
+            levelWrites.clear();
+            levelWrites = null;
+        }
         ghostOverlay.clear();
         entityChunks.clear();
+        entityChunks.trim(0);
         bridgeChunks.clear();
         pendingChunkInboxes.clear();
         dirty.clear();
+        dirty.trim(0);
+        if (inTransit != null) {
+            inTransit.clear();
+            inTransit = null;
+        }
         chunks.clear();
+        chunks.trim(0);
         borderOut = null;
         borderIn = null;
     }

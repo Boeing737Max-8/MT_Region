@@ -14,6 +14,7 @@ import java.util.concurrent.ConcurrentHashMap;
 /** Bảng đệm chéo biên, tráo ở barrier. Tách nguyên logic từ RegionEngine. */
 final class BorderExchange {
     private static final Logger LOGGER = LogUtils.getLogger();
+    private static final Comparator<Region> BY_ID = (a, b) -> Long.compare(a.id, b.id);
 
     private final RegionEngine engine;
 
@@ -26,6 +27,10 @@ final class BorderExchange {
     private final Set<Region> borderOutPending = ConcurrentHashMap.newKeySet();
     private final Set<Region> borderInPending = ConcurrentHashMap.newKeySet();
     private final ArrayList<Region> borderScratch = new ArrayList<>();
+
+    boolean hasPending() {
+        return !borderOutPending.isEmpty() || !borderInPending.isEmpty();
+    }
 
     void clear() {
         borderOutPending.clear();
@@ -74,14 +79,27 @@ final class BorderExchange {
             borderScratch.clear();
             borderScratch.addAll(borderOutPending);
             borderOutPending.clear();
-            borderScratch.sort(Comparator.comparingLong(r -> r.id));
+            borderScratch.sort(BY_ID);
+            long lastChunkKey = Long.MIN_VALUE;
+            Region lastDest = null;
             for (int i = 0; i < borderScratch.size(); i++) {
                 BorderBuffer out = borderScratch.get(i).borderOutOrNull();
                 if (out == null) {
                     continue;
                 }
-                for (int j = 0; j < out.size(); j++) {
-                    routeBorderRecord(out.target(j), out.source(j), out.meta(j));
+                int n = out.size();
+                for (int j = 0; j < n; j++) {
+                    long t = out.target(j);
+                    long ck = ChunkPos.asLong(BlockPos.getX(t) >> 4, BlockPos.getZ(t) >> 4);
+                    Region dest;
+                    if (ck == lastChunkKey && lastDest != null) {
+                        dest = lastDest;
+                    } else {
+                        dest = engine.chunkIndex.regionOf(ck);
+                        lastChunkKey = ck;
+                        lastDest = dest;
+                    }
+                    routeBorderRecord(dest, t, out.source(j), out.meta(j));
                 }
                 out.clear();
             }
@@ -92,15 +110,17 @@ final class BorderExchange {
         engine.metrics.borderExchanges.increment();
     }
 
-    private void routeBorderRecord(long target, long source, int meta) {
-        Region dest = engine.chunkIndex.regionOf(ChunkPos.asLong(BlockPos.getX(target) >> 4, BlockPos.getZ(target) >> 4));
+    private void routeBorderRecord(Region dest, long target, long source, int meta) {
         if (dest == null) {
             engine.metrics.borderDropped.increment();
             engine.pendingNeighbor.decrementAndGet();
             return;
         }
-        dest.borderIn().add(target, source, meta);
-        borderInPending.add(dest);
+        BorderBuffer in = dest.borderIn();
+        if (in.size() == 0) {
+            borderInPending.add(dest);
+        }
+        in.add(target, source, meta);
     }
 
     /** Bản ghi nằm ở bảng nhận của region đã đổi chủ (gộp/tách/đóng) thì chuyển sang chủ mới. */
@@ -119,19 +139,32 @@ final class BorderExchange {
             }
             int n = in.size();
             int keep = 0;
+            long lastChunkKey = Long.MIN_VALUE;
+            Region lastOwner = null;
             for (int j = 0; j < n; j++) {
                 long t = in.target(j);
                 long s = in.source(j);
                 int m = in.meta(j);
-                Region owner = engine.chunkIndex.regionOf(ChunkPos.asLong(BlockPos.getX(t) >> 4, BlockPos.getZ(t) >> 4));
+                long ck = ChunkPos.asLong(BlockPos.getX(t) >> 4, BlockPos.getZ(t) >> 4);
+                Region owner;
+                if (ck == lastChunkKey) {
+                    owner = lastOwner;
+                } else {
+                    owner = engine.chunkIndex.regionOf(ck);
+                    lastChunkKey = ck;
+                    lastOwner = owner;
+                }
                 if (owner == r && !r.closed) {
                     in.set(keep++, t, s, m);
                 } else if (owner == null) {
                     engine.metrics.borderDropped.increment();
                     engine.pendingNeighbor.decrementAndGet();
                 } else {
-                    owner.borderIn().add(t, s, m);
-                    borderInPending.add(owner);
+                    BorderBuffer ownerIn = owner.borderIn();
+                    if (ownerIn.size() == 0) {
+                        borderInPending.add(owner);
+                    }
+                    ownerIn.add(t, s, m);
                 }
             }
             in.truncate(keep);
@@ -165,8 +198,8 @@ final class BorderExchange {
         }
         RegionEngine.BorderRunner runner = borderRunner;
         int n = in.size();
+        engine.pendingNeighbor.addAndGet(-n);
         for (int i = 0; i < n; i++) {
-            engine.pendingNeighbor.decrementAndGet();
             try {
                 if (runner != null) {
                     runner.run(in.target(i), in.source(i), in.meta(i));

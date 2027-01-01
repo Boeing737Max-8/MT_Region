@@ -1,6 +1,7 @@
 package Thanhhoa.mt_region.api;
 
 import Thanhhoa.mt_region.core.gate.Handoff;
+import Thanhhoa.mt_region.core.gate.ModAcl;
 import Thanhhoa.mt_region.core.gate.RegionGate;
 import Thanhhoa.mt_region.core.gate.RegionGateProvider;
 import Thanhhoa.mt_region.core.link.LinkKind;
@@ -11,7 +12,9 @@ import Thanhhoa.mt_region.util.ChunkKeyUtil;
 import net.minecraft.core.BlockPos;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.state.BlockState;
 
 import java.util.Collection;
 import java.util.List;
@@ -24,6 +27,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
  * (không cần phụ thuộc vào các lớp nội bộ như RegionGate/RegionEngine).
  */
 public final class MtRegionApi {
+    public static final int API_VERSION = 2;
     private static final String MOD_BE_MODE = System.getProperty("mt_region.modBlockEntity", "auto");
     private static final Set<Class<? extends BlockEntity>> MAIN_THREAD_BLOCK_ENTITIES = ConcurrentHashMap.newKeySet();
     private static final List<String> MAIN_THREAD_BE_PREFIXES = new CopyOnWriteArrayList<>();
@@ -40,6 +44,36 @@ public final class MtRegionApi {
     /** @return true nếu thread hiện tại là một MT-Region-Worker. */
     public static boolean isRegionWorker() {
         return RegionEngine.isRegionWorker();
+    }
+
+    /**
+     * Mod tự khai là an toàn khi tick entity và block entity trên worker. Mod không khai sẽ tự động bị blacklist
+     * (tick trên Main). Gọi một lần lúc khởi tạo mod. Luật blacklist tường minh và keepBlockEntityOnMain vẫn thắng lời khai này.
+     */
+    public static void declareParallel(String modId) {
+        if (modId != null && !modId.isBlank()) {
+            ModAcl.allowParallel(modId.trim());
+        }
+    }
+
+    /**
+     * Đưa một mod vào blacklist tường minh (ép luôn tick trên Main, thắng cả {@link #declareParallel(String)}
+     * và cờ {@code -Dmt_region.parallelMods}). Không chặn {@code minecraft}.
+     */
+    public static void blacklistMod(String modId) {
+        if (modId != null && !modId.isBlank()) {
+            ModAcl.blacklist(modId.trim());
+        }
+    }
+
+    /** @return true nếu mod bị blacklist tường minh hoặc đang bị auto-blacklist (chưa khai parallel). */
+    public static boolean isBlacklisted(String modId) {
+        return ModAcl.isBlacklisted(modId);
+    }
+
+    /** @return true nếu mod được phép chạy song song trên worker. */
+    public static boolean isParallelAllowed(String modId) {
+        return ModAcl.isParallelAllowed(modId);
     }
 
     /** Kiểm tra thread hiện tại có quyền ghi trực tiếp tại {@code pos} hay không. */
@@ -156,6 +190,38 @@ public final class MtRegionApi {
         if (!LevelWriteBuffer.tryBuffer(task)) {
             gate.defer(1, task);
         }
+    }
+
+    /**
+     * Xếp một cập nhật cấp thế giới (World Update) chạy an toàn trên Main ngay sau barrier hiện tại
+     * theo thứ tự xác định. Nếu đang ở Main thì chạy ngay.
+     */
+    public static void queueWorldUpdate(Level level, Runnable update) {
+        runOnMainAfterBarrier(level, update);
+    }
+
+    /**
+     * Gửi cập nhật block cấp thế giới ({@code sendBlockUpdated}) an toàn qua Main sau barrier
+     * (dùng cho multiblock/network như Mekanism khi cần đồng bộ client/chunk từ worker).
+     */
+    public static void sendWorldBlockUpdate(Level level, BlockPos pos, BlockState oldState, BlockState newState, int flags) {
+        if (level == null || pos == null || newState == null) {
+            return;
+        }
+        BlockPos immutablePos = pos.immutable();
+        BlockState safeOld = oldState != null ? oldState : newState;
+        runOnMainAfterBarrier(level, () -> level.sendBlockUpdated(immutablePos, safeOld, newState, flags));
+    }
+
+    /**
+     * Gửi {@code updateNeighborsAt} cấp thế giới an toàn qua Main sau barrier.
+     */
+    public static void notifyWorldNeighbors(Level level, BlockPos pos, Block block) {
+        if (level == null || pos == null || block == null) {
+            return;
+        }
+        BlockPos immutablePos = pos.immutable();
+        runOnMainAfterBarrier(level, () -> level.updateNeighborsAt(immutablePos, block));
     }
 
     /** Hoãn chạy {@code task} trên Main sau {@code ticks} tick. */

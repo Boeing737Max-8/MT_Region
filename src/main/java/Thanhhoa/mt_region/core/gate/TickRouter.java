@@ -1,7 +1,14 @@
 package Thanhhoa.mt_region.core.gate;
 
+import Thanhhoa.mt_region.core.region.ChunkIndex;
+import Thanhhoa.mt_region.core.region.MultiblockCore;
 import Thanhhoa.mt_region.core.region.Region;
 import Thanhhoa.mt_region.core.region.RegionEngine;
+import net.minecraft.server.level.ServerPlayer;
+import net.minecraft.world.entity.Entity;
+import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.block.entity.TickingBlockEntity;
 
 /**
  * Điểm quyết định DUY NHẤT cho việc "tick này chạy ở đâu" (entity, block entity, scheduled block/fluid, random).
@@ -28,13 +35,53 @@ public final class TickRouter {
         /** Đang ở worker của region chủ chunk: chạy tại chỗ. */
         OWNED,
         /** Cần chuyển cho region chủ chunk: claim() nếu đang ở Main, không được thì Handoff. */
-        DISPATCH
+        DISPATCH,
+        /** Bị ép ở lại luồng hiện tại (người chơi, mod chưa được ACL cho chạy song song): chạy vanilla. */
+        MAIN,
+        /** Đã được phase multiblock nhận: caller không tick nữa. */
+        MULTIBLOCK
     }
 
     /** Cờ "đang chạy một tick đã được chuyển tới", để mixin không chặn lại chính lời gọi relay. Dùng chung mọi loại tick. */
     private static final ThreadLocal<Boolean> RELAYING = ThreadLocal.withInitial(() -> Boolean.FALSE);
 
     private TickRouter() {}
+
+    /** Cổng cho block entity: multiblock, rồi ACL, rồi quyền sở hữu chunk + kiểm tra hàng xóm 3x3 đã nạp. */
+    public static Route route(RegionGate gate, long chunkKey, Level level, TickingBlockEntity ticker, MultiblockCore multiblocks) {
+        if (MultiblockCore.mayMatchType(ticker.getType()) && multiblocks.offer(level.getBlockEntity(ticker.getPos()), ticker)) {
+            return Route.MULTIBLOCK;
+        }
+        if (ModAcl.blockEntityOnMain(level, ticker)) {
+            return Route.MAIN;
+        }
+        Route r = classify(gate, chunkKey);
+        if (r == Route.DISPATCH) {
+            ChunkIndex.ChunkEntry self = gate.engine().chunkIndex.getEntry(chunkKey);
+            if (self == null || (self.chunk != null && self.loadedNeighbors < 8)) {
+                return Route.MAIN;
+            }
+        }
+        return r;
+    }
+
+    /** Cổng cho entity: người chơi (kể cả đang cưỡi) và mod chưa được ACL cho phép ở lại Main. */
+    public static Route route(RegionGate gate, long chunkKey, Entity entity) {
+        if (entity instanceof ServerPlayer) {
+            return Route.MAIN;
+        }
+        if (entity.isVehicle()) {
+            for (Entity passenger : entity.getIndirectPassengers()) {
+                if (passenger instanceof ServerPlayer) {
+                    return Route.MAIN;
+                }
+            }
+        }
+        if (ModAcl.entityOnMain(entity)) {
+            return Route.MAIN;
+        }
+        return classify(gate, chunkKey);
+    }
 
     public static Route classify(RegionGate gate, long chunkKey) {
         if (RELAYING.get()) {

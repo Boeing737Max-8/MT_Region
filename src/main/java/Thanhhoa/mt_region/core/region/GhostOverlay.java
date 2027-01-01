@@ -12,11 +12,14 @@ import net.minecraft.world.level.block.state.BlockState;
  * (volatile) cho phép trả về ngay mà không giành khóa.
  */
 public final class GhostOverlay {
-    private final Long2ObjectOpenHashMap<BlockState> oldStates = new Long2ObjectOpenHashMap<>();
+    private Long2ObjectOpenHashMap<BlockState> oldStates;
     private volatile int count;
 
     public void recordIfAbsent(long packedBlockPos, BlockState oldState) {
         synchronized (this) {
+            if (oldStates == null) {
+                oldStates = new Long2ObjectOpenHashMap<>(4);
+            }
             if (!oldStates.containsKey(packedBlockPos)) {
                 oldStates.put(packedBlockPos, oldState);
                 count = oldStates.size();
@@ -29,7 +32,7 @@ public final class GhostOverlay {
             return null;
         }
         synchronized (this) {
-            return oldStates.get(packedBlockPos);
+            return oldStates == null ? null : oldStates.get(packedBlockPos);
         }
     }
 
@@ -38,7 +41,12 @@ public final class GhostOverlay {
             return;
         }
         synchronized (this) {
-            oldStates.clear();
+            if (oldStates != null) {
+                oldStates.clear();
+                if (oldStates.size() == 0) {
+                    oldStates = null;
+                }
+            }
             count = 0;
         }
     }

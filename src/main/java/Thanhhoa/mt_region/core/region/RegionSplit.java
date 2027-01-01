@@ -282,13 +282,26 @@ public final class RegionSplit {
             from.entityChunks.clear();
         }
         if (!from.pendingChunkInboxes.isEmpty()) {
-            for (Long ckObj : from.pendingChunkInboxes) {
-                int idx = compOf.get(ckObj.longValue());
+            long[] pendingKeys = from.pendingChunkInboxes.drainToLongArray();
+            for (long ck : pendingKeys) {
+                int idx = compOf.get(ck);
                 if (idx >= 0 && idx < kids.length) {
-                    kids[idx].pendingChunkInboxes.add(ckObj);
+                    kids[idx].pendingChunkInboxes.add(ck);
                 }
             }
-            from.pendingChunkInboxes.clear();
+        }
+        if (from.hasInTransit()) {
+            for (var e : from.inTransit.long2ObjectEntrySet()) {
+                int idx = compOf.get(e.getValue().chunkKey());
+                if (idx >= 0 && idx < kids.length) {
+                    Region kid = kids[idx];
+                    if (kid.inTransit == null) {
+                        kid.inTransit = new Long2ObjectOpenHashMap<>(2);
+                    }
+                    kid.inTransit.put(e.getLongKey(), e.getValue());
+                }
+            }
+            from.inTransit.clear();
         }
     }
 

@@ -27,6 +27,12 @@ public final class ChunkInbox {
         writeBuf.add(task);
     }
 
+    /** Lấy 1 task từ ngăn đọc hiện tại; null nếu ngăn đọc đang trống. Dùng ở đường nóng để không tạo lambda. */
+    public Handoff pollReadPhase() {
+        ConcurrentLinkedQueue<Handoff> readBuf = (readPhase == 0) ? buf0 : buf1;
+        return readBuf.poll();
+    }
+
     /** Rút tối đa {@code budget} task từ ngăn đọc hiện tại. */
     public int drainReadPhase(int budget, Consumer<Handoff> runner) {
         ConcurrentLinkedQueue<Handoff> readBuf = (readPhase == 0) ? buf0 : buf1;
