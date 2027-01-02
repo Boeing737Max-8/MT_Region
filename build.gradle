@@ -16,9 +16,7 @@ def gitExec = { String... args ->
 def gitTag = gitExec('describe', '--tags', '--exact-match')
 def gitBranch = gitExec('branch', '--show-current').replace('/', '-')
 def gitHash = gitExec('rev-parse', '--short', 'HEAD')
-def resolvedModVersion = gitTag
-        ?: (gitBranch ? (gitHash ? "${gitBranch}+${gitHash}" : gitBranch)
-        : (gitHash ?: mod_version))
+def resolvedModVersion = mod_version
 
 version = resolvedModVersion
 group = mod_group_id
@@ -94,6 +92,18 @@ neoForge {
             }
             if (System.getProperty('mt_region.multiThread') != null) {
                 systemProperty 'mt_region.multiThread', System.getProperty('mt_region.multiThread')
+            }
+            if (System.getProperty('mt_region.singleThread') != null) {
+                systemProperty 'mt_region.singleThread', System.getProperty('mt_region.singleThread')
+            }
+            if (System.getProperty('mt_region.parallelMods') != null) {
+                systemProperty 'mt_region.parallelMods', System.getProperty('mt_region.parallelMods')
+            }
+            if (System.getProperty('mt_region.blacklistMods') != null) {
+                systemProperty 'mt_region.blacklistMods', System.getProperty('mt_region.blacklistMods')
+            }
+            if (System.getProperty('mt_region.mekanismWorker') != null) {
+                systemProperty 'mt_region.mekanismWorker', System.getProperty('mt_region.mekanismWorker')
             }
             if (System.getProperty('mt_region.entityRead') != null) {
                 systemProperty 'mt_region.entityRead', System.getProperty('mt_region.entityRead')
@@ -175,6 +185,41 @@ tasks.register('runDenseBorderTest', JavaExec) {
     mainClass = 'Thanhhoa.mt_region.test.DenseCrossBorderTest'
 }
 
+tasks.register('runPatchTests', JavaExec) {
+    group = 'verification'
+    description = 'Run unit tests for BlockWrite, RegionGate.post boolean, RegionScheduler.heaviestFirst, and EngineHandoffs'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'Thanhhoa.mt_region.test.PatchBehaviorAndAclTest'
+}
+
+tasks.register('runComplexTests', JavaExec) {
+    group = 'verification'
+    description = 'Run complex BE pipeline, MultiblockCore, non-merging neighbor wave, and low-TPS stability tests'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'Thanhhoa.mt_region.test.ComplexBeMultiblockLowTpsTest'
+}
+
+tasks.register('runVanillaTests', JavaExec) {
+    group = 'verification'
+    description = 'Run vanilla Minecraft invariants tests (border determinism, redstone ON/OFF, unload, EntityCrossBuffer, atomic piston, entity transfer)'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'Thanhhoa.mt_region.test.VanillaInvariantsTest'
+}
+
+tasks.register('runSkewBench', JavaExec) {
+    group = 'verification'
+    description = 'Run straggler / skewed-load benchmark comparing Main vs Multi-thread under hotspot concentration'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'Thanhhoa.mt_region.test.SkewedLoadBenchTest'
+}
+
+tasks.register('runNetworkTests', JavaExec) {
+    group = 'verification'
+    description = 'Run standalone tests for NetworkAdapter, DeclaredNetworkAdapter, and MultiblockCore shared barrier'
+    classpath = sourceSets.test.runtimeClasspath
+    mainClass = 'Thanhhoa.mt_region.test.NetworkFrameworkTest'
+}
+
 
 dependencies {
     // Example mod dependency with JEI
@@ -245,4 +290,9 @@ idea {
         downloadSources = true
         downloadJavadoc = true
     }
+}
+
+tasks.withType(JavaExec).configureEach {
+    def v = System.getProperty('mt_region.maxNearChunks')
+    if (v != null) systemProperty 'mt_region.maxNearChunks', v
 }
