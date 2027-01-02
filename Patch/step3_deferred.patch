@@ -1,0 +1,133 @@
+diff --git a/src/main/java/Thanhhoa/mt_region/core/region/DeferredQueue.java b/src/main/java/Thanhhoa/mt_region/core/region/DeferredQueue.java
+new file mode 100644
+index 0000000..fce8ea9
+--- /dev/null
++++ b/src/main/java/Thanhhoa/mt_region/core/region/DeferredQueue.java
+@@ -0,0 +1,58 @@
++package Thanhhoa.mt_region.core.region;
++
++import com.mojang.logging.LogUtils;
++import org.slf4j.Logger;
++
++import java.util.ArrayList;
++import java.util.List;
++
++/** Việc chạy lại sau n tick. Tách nguyên logic từ RegionEngine. */
++final class DeferredQueue {
++    private static final Logger LOGGER = LogUtils.getLogger();
++
++    private record Delayed(long due, Runnable task) {}
++
++    private final RegionEngine engine;
++    private final ArrayList<Delayed> items = new ArrayList<>();
++
++    DeferredQueue(RegionEngine engine) {
++        this.engine = engine;
++    }
++
++    void add(int ticks, Runnable task) {
++        synchronized (items) {
++            items.add(new Delayed(engine.tick() + Math.max(1, ticks), task));
++        }
++    }
++
++    void runDue() {
++        List<Runnable> due = null;
++        long now = engine.tick();
++        synchronized (items) {
++            for (int i = items.size() - 1; i >= 0; i--) {
++                if (items.get(i).due() <= now) {
++                    if (due == null) {
++                        due = new ArrayList<>();
++                    }
++                    due.add(0, items.remove(i).task());
++                }
++            }
++        }
++        if (due != null) {
++            for (Runnable r : due) {
++                try {
++                    r.run();
++                } catch (Throwable t) {
++                    engine.metrics.taskFailed.increment();
++                    LOGGER.error("[MT_Region] deferred lỗi", t);
++                }
++            }
++        }
++    }
++
++    void clear() {
++        synchronized (items) {
++            items.clear();
++        }
++    }
++}
+diff --git a/src/main/java/Thanhhoa/mt_region/core/region/RegionEngine.java b/src/main/java/Thanhhoa/mt_region/core/region/RegionEngine.java
+index 2472451..e02b987 100644
+--- a/src/main/java/Thanhhoa/mt_region/core/region/RegionEngine.java
++++ b/src/main/java/Thanhhoa/mt_region/core/region/RegionEngine.java
+@@ -84,7 +84,6 @@ public final class RegionEngine {
+         }
+     }
+ 
+-    private record Delayed(long due, Runnable task) {}
+ 
+     private final AtomicLong nextRegionId = new AtomicLong(1L);
+     public final ChunkIndex chunkIndex = new ChunkIndex();
+@@ -114,7 +113,7 @@ public final class RegionEngine {
+     private AbsorbBatchHandoff lastBatch;
+ 
+     private final ConcurrentHashMap<PairKey, Long> released = new ConcurrentHashMap<>();
+-    private final ArrayList<Delayed> deferred = new ArrayList<>();
++    private final DeferredQueue deferred = new DeferredQueue(this);
+     private final Long2ObjectOpenHashMap<LongArrayList> dirtyOut = new Long2ObjectOpenHashMap<>();
+ 
+     public RegionEngine() {
+@@ -960,9 +959,7 @@ public final class RegionEngine {
+         for (int i = 0; i < PHASE_COUNT; i++) {
+             phasePending.get(i).clear();
+         }
+-        synchronized (deferred) {
+-            deferred.clear();
+-        }
++        deferred.clear();
+         synchronized (dirtyOut) {
+             dirtyOut.clear();
+         }
+@@ -1055,34 +1052,11 @@ public final class RegionEngine {
+ 
+     /** Chạy lại sau n tick (explosion RETRY_LATER, AddEdge chờ gộp). Chạy ngoài region, ở đầu lượt driver. */
+     public void defer(int ticks, Runnable task) {
+-        synchronized (deferred) {
+-            deferred.add(new Delayed(tick() + Math.max(1, ticks), task));
+-        }
++        deferred.add(ticks, task);
+     }
+ 
+     public void runDeferred() {
+-        List<Runnable> due = null;
+-        long now = tick();
+-        synchronized (deferred) {
+-            for (int i = deferred.size() - 1; i >= 0; i--) {
+-                if (deferred.get(i).due() <= now) {
+-                    if (due == null) {
+-                        due = new ArrayList<>();
+-                    }
+-                    due.add(0, deferred.remove(i).task());
+-                }
+-            }
+-        }
+-        if (due != null) {
+-            for (Runnable r : due) {
+-                try {
+-                    r.run();
+-                } catch (Throwable t) {
+-                    metrics.taskFailed.increment();
+-                    LOGGER.error("[MT_Region] deferred lỗi", t);
+-                }
+-            }
+-        }
++        deferred.runDue();
+     }
+ 
+     // ---------------------------------------------------------------- handoffs

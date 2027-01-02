@@ -1,0 +1,117 @@
+diff --git a/src/main/java/Thanhhoa/mt_region/core/region/PhaseQueue.java b/src/main/java/Thanhhoa/mt_region/core/region/PhaseQueue.java
+new file mode 100644
+index 0000000..9eb28e0
+--- /dev/null
++++ b/src/main/java/Thanhhoa/mt_region/core/region/PhaseQueue.java
+@@ -0,0 +1,50 @@
++package Thanhhoa.mt_region.core.region;
++
++import java.util.ArrayList;
++import java.util.List;
++import java.util.Set;
++import java.util.concurrent.ConcurrentHashMap;
++
++/** Region có việc trong từng pha tick (chỉ Main thêm/xóa). Tách nguyên logic từ RegionEngine. */
++final class PhaseQueue {
++    private final List<Set<Region>> pending;
++
++    PhaseQueue(int phaseCount) {
++        List<Set<Region>> sets = new ArrayList<>(phaseCount);
++        for (int i = 0; i < phaseCount; i++) {
++            sets.add(ConcurrentHashMap.<Region>newKeySet());
++        }
++        this.pending = List.copyOf(sets);
++    }
++
++    void mark(int phase, Region r) {
++        // Chỉ Main gọi (qua claim) và chỉ Main lấy (take): bit trong Region là đủ, khỏi băm vào tập concurrent
++        // cho từng entity / block entity / chunk mỗi tick.
++        int bit = 1 << phase;
++        if ((r.phaseMask & bit) != 0) {
++            return;
++        }
++        r.phaseMask |= bit;
++        pending.get(phase).add(r);
++    }
++
++    void take(int phase, List<Region> out) {
++        out.clear();
++        Set<Region> set = pending.get(phase);
++        if (set.isEmpty()) {
++            return;
++        }
++        out.addAll(set);
++        set.clear();
++        int clear = ~(1 << phase);
++        for (int i = 0; i < out.size(); i++) {
++            out.get(i).phaseMask &= clear;
++        }
++    }
++
++    void clear() {
++        for (Set<Region> set : pending) {
++            set.clear();
++        }
++    }
++}
+diff --git a/src/main/java/Thanhhoa/mt_region/core/region/RegionEngine.java b/src/main/java/Thanhhoa/mt_region/core/region/RegionEngine.java
+index 3407cae..48cb4ae 100644
+--- a/src/main/java/Thanhhoa/mt_region/core/region/RegionEngine.java
++++ b/src/main/java/Thanhhoa/mt_region/core/region/RegionEngine.java
+@@ -404,12 +404,7 @@ public final class RegionEngine {
+     public static final int PHASE_BLOCK_ENTITY = 3;
+     public static final int PHASE_COUNT = 4;
+ 
+-    /** Region có việc trong hàng đợi của từng pha (chỉ Main thêm/xóa, worker không chạm). */
+-    private final List<Set<Region>> phasePending = List.of(
+-            ConcurrentHashMap.<Region>newKeySet(),
+-            ConcurrentHashMap.<Region>newKeySet(),
+-            ConcurrentHashMap.<Region>newKeySet(),
+-            ConcurrentHashMap.<Region>newKeySet());
++    private final PhaseQueue phases = new PhaseQueue(PHASE_COUNT);
+ 
+     /**
+      * Lấy region hợp lệ để Main xếp việc tick vào hàng đợi của nó (không Handoff, không qua inbox, không sort).
+@@ -436,29 +431,12 @@ public final class RegionEngine {
+     }
+ 
+     public void markPhasePending(int phase, Region r) {
+-        // Chỉ Main gọi (qua claim) và chỉ Main lấy (takePhase): bit trong Region là đủ, khỏi băm vào tập concurrent
+-        // cho từng entity / block entity / chunk mỗi tick.
+-        int bit = 1 << phase;
+-        if ((r.phaseMask & bit) != 0) {
+-            return;
+-        }
+-        r.phaseMask |= bit;
+-        phasePending.get(phase).add(r);
++        phases.mark(phase, r);
+     }
+ 
+     /** Lấy (và xóa khỏi tập chờ) các region có việc trong pha, ghi vào danh sách tái sử dụng. Chỉ gọi trên Main, ở barrier. */
+     public void takePhase(int phase, List<Region> out) {
+-        out.clear();
+-        Set<Region> set = phasePending.get(phase);
+-        if (set.isEmpty()) {
+-            return;
+-        }
+-        out.addAll(set);
+-        set.clear();
+-        int clear = ~(1 << phase);
+-        for (int i = 0; i < out.size(); i++) {
+-            out.get(i).phaseMask &= clear;
+-        }
++        phases.take(phase, out);
+     }
+ 
+     // ---------------------------------------------------------------- bảng đệm chéo biên (tráo ở barrier)
+@@ -956,9 +934,7 @@ public final class RegionEngine {
+         chunkIndex.clear();
+         active.clear();
+         watch.clear();
+-        for (int i = 0; i < PHASE_COUNT; i++) {
+-            phasePending.get(i).clear();
+-        }
++        phases.clear();
+         deferred.clear();
+         dirtyOut.clear();
+         borders.clear();
