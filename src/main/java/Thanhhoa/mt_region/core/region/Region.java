@@ -207,7 +207,8 @@ public final class Region {
      */
     public void recordWorkNanos(long nanos) {
         long prev = emaWorkNanos;
-        emaWorkNanos = (prev == 0L) ? nanos : ((prev * 3L + nanos) >>> 2);
+        // Fast-attack / slow-decay: tải tăng đột ngột thì bám ngay để không cấp thiếu worker, tải giảm thì hạ dần.
+        emaWorkNanos = (nanos >= prev) ? nanos : ((prev * 3L + nanos) >>> 2);
         windowWorkNanos += nanos;
     }
 
