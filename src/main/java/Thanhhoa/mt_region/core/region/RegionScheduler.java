@@ -300,6 +300,28 @@ public final class RegionScheduler {
         runParallelBatch(this.engine, batch, work);
     }
 
+    /** Tối thiểu ~µs (EMA workScore) cho mỗi worker được đánh thức; tránh đánh thức cả 14 thread cho batch nhẹ. */
+    private static final int MIN_WORK_PER_WORKER = Integer.getInteger("mt_region.minWorkPerWorkerUs", 250);
+
+    private int chooseWorkerCount(List<Region> order, int n) {
+        int maxWorkers = Math.min(threads, n);
+        if (maxWorkers <= 1 || MIN_WORK_PER_WORKER <= 0) {
+            return maxWorkers;
+        }
+        long total = 0L;
+        for (int i = 0; i < n; i++) {
+            int s = order.get(i).workScore;
+            if (s > 0) {
+                total += s;
+            }
+        }
+        if (total <= 0L) {
+            return maxWorkers;
+        }
+        int needed = (int) ((total + MIN_WORK_PER_WORKER - 1L) / MIN_WORK_PER_WORKER);
+        return Math.max(1, Math.min(maxWorkers, needed));
+    }
+
     public void runParallelBatch(RegionEngine targetEngine, List<Region> batch, Consumer<Region> work) {
         int n = batch.size();
         if (n == 0) {
@@ -311,8 +333,8 @@ public final class RegionScheduler {
             }
             return;
         }
-        int workerCount = Math.min(threads, n);
-        List<Region> order = heaviestFirstInto(batch, workerCount, orderBuf);
+        List<Region> order = heaviestFirstInto(batch, threads, orderBuf);
+        int workerCount = chooseWorkerCount(order, n);
         nextIdx.set(0);
         dispatchAndAwait(targetEngine, order, work, n, workerCount, false);
     }
@@ -347,10 +369,11 @@ public final class RegionScheduler {
                 readyQueue.add(r);
             }
         }
-        if (inFlight.get() == 0) {
+        int active = inFlight.get();
+        if (active == 0) {
             return;
         }
-        int workerCount = Math.min(threads, n);
+        int workerCount = Math.min(active, chooseWorkerCount(order, n));
         dynamicActive = true;
         try {
             dispatchAndAwait(targetEngine, order, work, n, workerCount, true);
